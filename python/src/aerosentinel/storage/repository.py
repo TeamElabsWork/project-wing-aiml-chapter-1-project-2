@@ -368,6 +368,9 @@ class PostgresRepository:
             raise RuntimeError("Install the aerosentinel package dependencies to use PostgreSQL") from exc
         return psycopg.connect(self.database_url)
 
+    def close(self) -> None:
+        """No-op: each call opens and closes its own connection."""
+
     def regions(self) -> list[str]:
         with self._connect() as conn:
             with conn.cursor() as cur:
