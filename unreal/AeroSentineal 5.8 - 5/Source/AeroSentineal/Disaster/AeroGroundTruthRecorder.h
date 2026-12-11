@@ -32,7 +32,7 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster", meta = (ClampMin = "0.1"))
 	float SampleIntervalSimSeconds = 5.0f;
 
-	/** Absolute path of the JSONL timeline, resolved on BeginPlay. */
+	/** Absolute path of the current run's JSONL timeline. */
 	UPROPERTY(BlueprintReadOnly, Category = "Aero|Disaster")
 	FString TimelinePath;
 
@@ -48,6 +48,9 @@ private:
 	UFUNCTION()
 	void HandleSimTimeAdvanced(double SimulationSeconds, float DeltaSimSeconds);
 
-	/** Sim seconds accumulated since the last written sample. */
-	float PendingSimSeconds = 0.0f;
+	/** Writes the timeline for an explicit instant, evaluating every hazard at that instant. */
+	void WriteTimelineSampleAt(double SampleSimSeconds);
+
+	/** Sim seconds accumulated since the last written sample. Double, so a long run keeps its remainder. */
+	double PendingSimSeconds = 0.0;
 };

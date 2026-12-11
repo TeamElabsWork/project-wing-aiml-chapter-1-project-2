@@ -44,7 +44,7 @@ void UAeroWaterLevelSensorComponent::CaptureSample(double SimulationSeconds)
 
 	const float GroundTruthDepthCm = FMath::Max(0.0f, GroundTruth.WaterDepthCm);
 	const float Draw = bUseScenarioNoise ? ScenarioNoise.GetFraction() :
-		AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout);
+		AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout);
 	const double ScheduleSeconds = ScenarioSeconds + ScheduleEpsilonSeconds;
 	const bool bOutage = OutageStartScenarioSeconds >= 0 && ScheduleSeconds >= OutageStartScenarioSeconds &&
 		ScheduleSeconds < OutageEndScenarioSeconds;
@@ -61,7 +61,7 @@ void UAeroWaterLevelSensorComponent::CaptureSample(double SimulationSeconds)
 		const float Noise = bUseScenarioNoise
 			? FMath::Sqrt(-2.0f * FMath::Loge(FMath::Max(ScenarioNoise.GetFraction(), 1.0e-6f))) *
 			  FMath::Cos(2.0f * PI * ScenarioNoise.GetFraction())
-			: AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltNoise);
+			: AeroRecord::GaussianSample(this, SimulationSeconds, SaltNoise);
 		const float MeasuredDepthCm = FMath::Max(0.0f,
 			GroundTruthDepthCm + SensorBiasCm + Noise * SensorNoiseSigmaCm);
 		Water->SetNumberField(TEXT("water_depth_cm_measured"), MeasuredDepthCm);

@@ -85,7 +85,7 @@ independently. Register entry: `Documentation/THIRD_PARTY_ASSETS.md` row 1.
 | **PIE: geo subsystem resolves at runtime** | `is_geo_reference_ready = true`; landscape centre (100000, 100000, 7000) cm → 46.471876 N, 6.922751 E, **450.00 m** (= 380 m origin + 70 m terrain) |
 | **PIE: false georeference warning removed** | Second run logged only the clock reset line; no "No GeoReferencingSystem" warning |
 | Settings ini persistence | **Confirmed after a clean rebuild + restart**: origin 46.4813 / 6.9104 / 380.0, drone `DRN-001`, start 2026 all loaded from `[/Script/AeroSentineal.AeroSimSettings]` in `Config/DefaultGame.ini` |
-| Dataset root resolution | `GetAbsoluteDatasetRoot()` → `D:/UnrealEngine/AeroSentineal/Simulation/Datasets` (fixed — `FPaths::ProjectDir()` is relative inside an editor process, so the path is now routed through `IFileManager`) |
+| Dataset root resolution | `Simulation/Datasets` is resolved relative to the active project; the absolute path is machine-specific. `start_valley.ps1` overrides the live monitoring output to `Saved/DarjeelingLab`. |
 
 ## What remains incomplete
 

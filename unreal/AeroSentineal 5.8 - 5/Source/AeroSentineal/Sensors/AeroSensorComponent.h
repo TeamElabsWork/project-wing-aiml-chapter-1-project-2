@@ -62,6 +62,15 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Aero|Sensor")
 	bool IsSensorEnabled() const { return bSensorEnabled; }
 
+	/**
+	 * Simulation instant of the sample being captured right now.
+	 *
+	 * The clock hands the sensor one delta for the whole frame, but a step longer than the capture
+	 * interval is several samples. Each one is stamped with the instant of its own interval rather
+	 * than with the end of the step, which is what stops a table of files sharing one UTC second.
+	 */
+	double GetActiveSampleSimSeconds() const { return ActiveSampleSimSeconds; }
+
 	const FJsonObject* GetLastMeasurement() const { return LastMeasurement.Get(); }
 
 protected:
@@ -77,6 +86,9 @@ protected:
 
 	/** Sim seconds accumulated since the last sample. */
 	double PendingSimSeconds = 0.0;
+
+	/** Instant of the sample in progress; see GetActiveSampleSimSeconds(). */
+	double ActiveSampleSimSeconds = 0.0;
 	uint64 LastCaptureFrame = MAX_uint64;
 	mutable TSharedPtr<FJsonObject> LastMeasurement;
 };

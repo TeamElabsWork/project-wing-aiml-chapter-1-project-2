@@ -22,6 +22,7 @@ CHANNELS = {
     },
     SensorType.THERMAL: {"surface_temp_c": (-80, 1200, 650)},
     SensorType.RGB: {"fire_area_m2": (0, 80_000_000, 1_000_000)},
+    SensorType.SEISMIC: {"seismic_intensity": (0, 1, 0.25)},
 }
 
 

@@ -1,7 +1,7 @@
-"""D1 training entry point.  python -m aerosentinel.perception.train_yolo --data data/hazards.yaml
+"""D1 training entry point.
 
-Dataset prep: images + labels exported from Unreal (see unreal/AeroSentineal/Simulation) in YOLO format;
-write a data YAML with classes: flood, fire, smoke, landslide, crack.
+Prepare Unreal images and labels with ``scripts/build_unreal_yolo_dataset.py``; its
+dataset YAML uses the class taxonomy declared by the run manifests.
 """
 from __future__ import annotations
 

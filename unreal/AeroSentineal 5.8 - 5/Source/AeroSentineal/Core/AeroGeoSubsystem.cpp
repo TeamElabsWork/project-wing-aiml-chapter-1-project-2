@@ -7,6 +7,45 @@
 #include "Kismet/GameplayStatics.h"
 #include "World/AeroHighlandLandscape.h"
 
+namespace
+{
+	FString ProjectedCrsForOrigin(double Latitude, double Longitude)
+	{
+		if (Latitude >= 84.0)
+		{
+			return TEXT("EPSG:32661");
+		}
+		if (Latitude <= -80.0)
+		{
+			return TEXT("EPSG:32761");
+		}
+
+		int32 Zone = FMath::Clamp(FMath::FloorToInt((Longitude + 180.0) / 6.0) + 1, 1, 60);
+		if (Latitude >= 56.0 && Latitude < 64.0 && Longitude >= 3.0 && Longitude < 12.0)
+		{
+			Zone = 32;
+		}
+		else if (Latitude >= 72.0 && Latitude < 84.0)
+		{
+			if (Longitude >= 0.0 && Longitude < 9.0) Zone = 31;
+			else if (Longitude >= 9.0 && Longitude < 21.0) Zone = 33;
+			else if (Longitude >= 21.0 && Longitude < 33.0) Zone = 35;
+			else if (Longitude >= 33.0 && Longitude < 42.0) Zone = 37;
+		}
+
+		return FString::Printf(TEXT("EPSG:%05d"), (Latitude >= 0.0 ? 32600 : 32700) + Zone);
+	}
+
+	bool IsValidGeographicOrigin(const UAeroSimSettings& Settings)
+	{
+		return FMath::IsFinite(Settings.OriginLatitude)
+			&& Settings.OriginLatitude >= -90.0 && Settings.OriginLatitude <= 90.0
+			&& FMath::IsFinite(Settings.OriginLongitude)
+			&& Settings.OriginLongitude >= -180.0 && Settings.OriginLongitude <= 180.0
+			&& FMath::IsFinite(Settings.OriginAltitude);
+	}
+}
+
 void UAeroGeoSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -28,20 +67,35 @@ void UAeroGeoSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 	}
 
 	const UAeroSimSettings* Settings = GetDefault<UAeroSimSettings>();
-	if (InWorld.IsGameWorld() && Settings->bDarjeelingHighlands
-		&& UGameplayStatics::GetCurrentLevelName(&InWorld) == TEXT("L_AeroValley"))
+	if (!InWorld.IsGameWorld())
 	{
-		if (Geo)
+		return;
+	}
+
+	if (Settings->bUseConfiguredGeographicOrigin && Geo)
+	{
+		if (!IsValidGeographicOrigin(*Settings))
 		{
-			Geo->ProjectedCRS = TEXT("EPSG:32645");
+			UE_LOG(LogAeroSentinel, Error,
+				TEXT("Invalid geographic origin: latitude must be [-90, 90], longitude [-180, 180], and altitude finite."));
+		}
+		else
+		{
+			Geo->ProjectedCRS = ProjectedCrsForOrigin(Settings->OriginLatitude, Settings->OriginLongitude);
 			Geo->bOriginLocationInProjectedCRS = false;
 			Geo->OriginLatitude = Settings->OriginLatitude;
 			Geo->OriginLongitude = Settings->OriginLongitude;
 			Geo->OriginAltitude = Settings->OriginAltitude;
 			Geo->ApplySettings();
-			UE_LOG(LogAeroSentinel, Log, TEXT("Darjeeling training origin %.5f, %.5f, %.0f m (UTM 45N)"),
-				Geo->OriginLatitude, Geo->OriginLongitude, Geo->OriginAltitude);
+			UE_LOG(LogAeroSentinel, Log,
+				TEXT("Configured geographic origin %.5f, %.5f, %.0f m using %s."),
+				Geo->OriginLatitude, Geo->OriginLongitude, Geo->OriginAltitude, *Geo->ProjectedCRS);
 		}
+	}
+
+	if (Settings->bDarjeelingHighlands
+		&& UGameplayStatics::GetCurrentLevelName(&InWorld) == TEXT("L_AeroValley"))
+	{
 		Highlands = InWorld.SpawnActor<AAeroHighlandLandscape>();
 	}
 }

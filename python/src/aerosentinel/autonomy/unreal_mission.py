@@ -31,8 +31,11 @@ from .unreal_telemetry import DIRECTORIES, NativeTelemetry
 
 
 def bridge_directory() -> Path:
-    project = Path(__file__).resolve().parents[4] / "unreal" / "AeroSentineal"
-    return Path(os.environ.get("AEROSENTINEL_UNREAL_BRIDGE_DIR", project / "Simulation" / "AgentBridge"))
+    override = os.getenv("AEROSENTINEL_UNREAL_BRIDGE_DIR", "").strip()
+    if override:
+        return Path(override)
+    project = Path(__file__).resolve().parents[4] / "unreal" / "AeroSentineal 5.8 - 5"
+    return project / "Simulation" / "AgentBridge"
 
 
 class NativeWorld(BaseModel):

@@ -62,29 +62,29 @@ void UAeroWeatherSensorComponent::CaptureSample(double SimulationSeconds)
 		const float GroundTruthVisibility = FMath::Max(0.0f,
 			State.VisibilityMeters * (1.0f - HazardDelta.VisibilityLossFraction));
 
-		const bool bDropped = AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout) < DropoutProbability;
-		const float Gaussian = AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltTemperature);
+		const bool bDropped = AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout) < DropoutProbability;
+		const float Gaussian = AeroRecord::GaussianSample(this, SimulationSeconds, SaltTemperature);
 
 		const float MeasuredTemperature = GroundTruthTemperature + TemperatureBiasCelsius + Gaussian * TemperatureSigmaCelsius;
 		const float MeasuredWind = FMath::Max(0.0f, State.WindSpeedMps
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltWind) * WindSigmaMps);
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltWind) * WindSigmaMps);
 		const float MeasuredPrecipitation = FMath::Max(0.0f, State.PrecipitationMmPerHour
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltPrecipitation) * PrecipitationSigmaMmPerHour);
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltPrecipitation) * PrecipitationSigmaMmPerHour);
 		const float MeasuredVisibility = FMath::Max(0.0f, GroundTruthVisibility
-			* (1.0f + AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltVisibility) * VisibilityRelativeSigma));
+			* (1.0f + AeroRecord::GaussianSample(this, SimulationSeconds, SaltVisibility) * VisibilityRelativeSigma));
 
 		TSharedRef<FJsonObject> WeatherBlock = MakeShared<FJsonObject>();
 		WeatherBlock->SetBoolField(TEXT("dropout"), bDropped);
+		WeatherBlock->SetNumberField(TEXT("air_temperature_c_ground_truth"), GroundTruthTemperature);
+		WeatherBlock->SetNumberField(TEXT("wind_speed_mps_ground_truth"), State.WindSpeedMps);
+		WeatherBlock->SetNumberField(TEXT("precipitation_mm_per_hour_ground_truth"), State.PrecipitationMmPerHour);
+		WeatherBlock->SetNumberField(TEXT("visibility_m_ground_truth"), GroundTruthVisibility);
 
 		if (!bDropped)
 		{
-			WeatherBlock->SetNumberField(TEXT("air_temperature_c_ground_truth"), GroundTruthTemperature);
 			WeatherBlock->SetNumberField(TEXT("air_temperature_c_measured"), MeasuredTemperature);
-			WeatherBlock->SetNumberField(TEXT("wind_speed_mps_ground_truth"), State.WindSpeedMps);
 			WeatherBlock->SetNumberField(TEXT("wind_speed_mps_measured"), MeasuredWind);
-			WeatherBlock->SetNumberField(TEXT("precipitation_mm_per_hour_ground_truth"), State.PrecipitationMmPerHour);
 			WeatherBlock->SetNumberField(TEXT("precipitation_mm_per_hour_measured"), MeasuredPrecipitation);
-			WeatherBlock->SetNumberField(TEXT("visibility_m_ground_truth"), GroundTruthVisibility);
 			WeatherBlock->SetNumberField(TEXT("visibility_m_measured"), MeasuredVisibility);
 		}
 

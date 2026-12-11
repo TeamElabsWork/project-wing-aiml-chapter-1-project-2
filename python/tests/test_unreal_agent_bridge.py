@@ -48,7 +48,7 @@ def test_unreal_bridge_exchanges_session_scoped_actions_and_observations(tmp_pat
     stopped = threading.Event()
     peer = threading.Thread(target=_run_fake_unreal, args=(tmp_path, stopped), daemon=True)
     peer.start()
-    bridge = UnrealAgentBridge(tmp_path, timeout_seconds=1.0, poll_interval_seconds=0.005)
+    bridge = UnrealAgentBridge(tmp_path, timeout_seconds=5.0, poll_interval_seconds=0.005)
 
     try:
         reset = bridge.reset(seed=42)

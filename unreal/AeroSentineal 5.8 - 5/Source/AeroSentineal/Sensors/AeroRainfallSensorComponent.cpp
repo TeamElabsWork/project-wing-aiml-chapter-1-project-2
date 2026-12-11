@@ -36,7 +36,7 @@ void UAeroRainfallSensorComponent::CaptureSample(double SimulationSeconds)
 		}
 	}
 
-	const bool bDropped = AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout) < DropoutProbability;
+	const bool bDropped = AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout) < DropoutProbability;
 	TSharedRef<FJsonObject> Rain = MakeShared<FJsonObject>();
 	Rain->SetBoolField(TEXT("dropout"), bDropped);
 	Rain->SetBoolField(TEXT("weather_director_available"), bHasWeatherDirector);
@@ -48,7 +48,7 @@ void UAeroRainfallSensorComponent::CaptureSample(double SimulationSeconds)
 	{
 		const float MeasuredRainfall = FMath::Max(0.0f,
 			GroundTruthRainfall + SensorBiasMmPerHour
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltNoise) * SensorNoiseSigmaMmPerHour);
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltNoise) * SensorNoiseSigmaMmPerHour);
 		Rain->SetNumberField(TEXT("rainfall_mm_per_hour_measured"), MeasuredRainfall);
 
 		// Held for the landslide condition, which needs rainfall beside soil moisture: wet soil alone is

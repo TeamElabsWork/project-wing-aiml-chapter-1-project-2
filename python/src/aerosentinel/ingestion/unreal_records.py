@@ -15,6 +15,7 @@ SENSORS = {
     "soilmoisture": ("soil_moisture", "soil_moisture"),
     "weather": ("weather", "weather"),
     "gas": ("gas", "gas"),
+    "seismic": ("seismic", "seismic"),
     "telemetry": ("telemetry", "telemetry"),
 }
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024

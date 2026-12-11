@@ -1,6 +1,6 @@
 # B3 · AeroValley World Builder
 
-Open **L_AeroValley** in the tracked `unreal/AeroSentineal` project. It contains a roughly
+Open **L_AeroValley** in the tracked `unreal/AeroSentineal 5.8 - 5` project. It contains a roughly
 2 km × 2 km Landscape, the river, three road splines with mesh surfaces, two bridges, a
 village and a functional drone dock. The distant ridges and tea plots appear when you
 press **Play** with the Darjeeling Highlands profile enabled. [Windows build and playback](../README.md#play-the-darjeeling-highlands-on-windows)
@@ -66,8 +66,8 @@ the route and its scenery in rain. Unreal runs this check and flight on its own.
 To check the saved map from PowerShell, run the audit through the editor commandlet.
 
 ```powershell
-$project = (Resolve-Path .\unreal\AeroSentineal\AeroSentineal.uproject).Path
-$audit = (Resolve-Path .\unreal\AeroSentineal\Content\Python\aero_world_builder.py).Path
+$project = (Resolve-Path '.\unreal\AeroSentineal 5.8 - 5\AeroSentineal.uproject').Path
+$audit = (Resolve-Path '.\unreal\AeroSentineal 5.8 - 5\Content\Python\aero_world_builder.py').Path
 $editor = Join-Path $env:ProgramFiles 'Epic Games\UE_5.8\Engine\Binaries\Win64\UnrealEditor-Cmd.exe'
 & $editor $project '-run=pythonscript' "-script=$audit" '-EnablePlugins=PythonScriptPlugin' '-unattended' '-nullrhi' '-stdout'
 ```

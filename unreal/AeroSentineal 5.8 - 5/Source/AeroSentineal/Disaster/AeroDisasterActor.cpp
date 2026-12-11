@@ -4,9 +4,11 @@
 
 #include "Components/SceneComponent.h"
 #include "Engine/World.h"
+#include "Kismet/GameplayStatics.h"
 #include "Core/AeroLog.h"
 #include "Core/AeroSimClockSubsystem.h"
 #include "Disaster/AeroDisasterSubsystem.h"
+#include "World/AeroWeatherDirector.h"
 
 AAeroDisasterActor::AAeroDisasterActor()
 {
@@ -77,27 +79,23 @@ void AAeroDisasterActor::AdvanceHazard(float DeltaSeconds)
 	ApplyDisasterState();
 }
 
-void AAeroDisasterActor::UpdateLifecycle()
+void AAeroDisasterActor::RefreshScenarioStart()
 {
-	const UWorld* World = GetWorld();
-	if (!World)
+	if (const UWorld* World = GetWorld())
 	{
-		return;
+		if (const UAeroDisasterSubsystem* Disasters = World->GetSubsystem<UAeroDisasterSubsystem>())
+		{
+			ScenarioStartSimSeconds = Disasters->GetScenarioStartSimSeconds();
+		}
 	}
+}
 
+void AAeroDisasterActor::EvaluateAt(double NowSimSeconds)
+{
 	// The scenario start moves when an episode is reset, so it is re-read rather than cached at BeginPlay.
-	if (const UAeroDisasterSubsystem* Disasters = World->GetSubsystem<UAeroDisasterSubsystem>())
-	{
-		ScenarioStartSimSeconds = Disasters->GetScenarioStartSimSeconds();
-	}
+	RefreshScenarioStart();
 
-	double Now = 0.0;
-	if (const UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>())
-	{
-		Now = Clock->GetSimulationSeconds();
-	}
-
-	ElapsedSimSeconds = Now - ScenarioStartSimSeconds - static_cast<double>(TriggerDelaySimSeconds);
+	ElapsedSimSeconds = NowSimSeconds - ScenarioStartSimSeconds - static_cast<double>(TriggerDelaySimSeconds);
 
 	const float Trigger = FMath::Max(TriggerDurationSimSeconds, 1.0e-3f);
 	const float Develop = FMath::Max(DevelopDurationSimSeconds, 1.0e-3f);
@@ -140,8 +138,81 @@ void AAeroDisasterActor::UpdateLifecycle()
 
 	SeverityFraction = FMath::Clamp(SeverityFraction, 0.0f, 1.0f);
 	Severity = SeverityFraction * FMath::Clamp(PeakSeverity, 0.0f, 1.0f);
-	AffectedRadiusCm = FMath::Lerp(InitialRadiusCm, MaxRadiusCm, SeverityFraction);
 
+	// The atmosphere drives how far the footprint reaches, so it is sampled on the same evaluation that
+	// consumes it: the extent and the forcing behind it can never disagree.
+	SampleEnvironmentForcing();
+
+	// The footprint scales with the realised magnitude, so a mild event is also a SMALL event. A hazard
+	// that has not started has no footprint at all: reporting its initial radius while Idle put a
+	// phantom fire in the ground-truth timeline.
+	const bool bInProgress = Phase != EAeroDisasterPhase::Idle && Phase != EAeroDisasterPhase::Terminated;
+	AffectedRadiusCm = bInProgress ? ComputeAffectedRadiusCm(Severity) : 0.0f;
+}
+
+float AAeroDisasterActor::ComputeAffectedRadiusCm(float InSeverity) const
+{
+	return FMath::Lerp(InitialRadiusCm, MaxRadiusCm, InSeverity);
+}
+
+double AAeroDisasterActor::GetFrontAdvanceSeconds() const
+{
+	const double AdvanceWindow = static_cast<double>(TriggerDurationSimSeconds)
+		+ static_cast<double>(DevelopDurationSimSeconds)
+		+ static_cast<double>(PeakDurationSimSeconds);
+
+	return FMath::Clamp(ElapsedSimSeconds, 0.0, FMath::Max(AdvanceWindow, 0.0));
+}
+
+const AAeroWeatherDirector* AAeroDisasterActor::GetWeatherDirector() const
+{
+	if (!bWeatherDirectorSearched)
+	{
+		bWeatherDirectorSearched = true;
+		if (const UWorld* World = GetWorld())
+		{
+			CachedWeatherDirector = Cast<AAeroWeatherDirector>(
+				UGameplayStatics::GetActorOfClass(World, AAeroWeatherDirector::StaticClass()));
+		}
+	}
+
+	return CachedWeatherDirector.Get();
+}
+
+void AAeroDisasterActor::SampleEnvironmentForcing()
+{
+	// A level with no weather director still has to simulate: forcing stays at its neutral value (still
+	// air, no rain) rather than being invented.
+	if (const AAeroWeatherDirector* Weather = GetWeatherDirector())
+	{
+		const FAeroWeatherState& State = Weather->GetWeatherState();
+		EnvironmentWindMps = FMath::Max(State.WindSpeedMps, 0.0f);
+		EnvironmentPrecipitationMmPerHour = FMath::Max(State.PrecipitationMmPerHour, 0.0f);
+		return;
+	}
+
+	EnvironmentWindMps = 0.0f;
+	EnvironmentPrecipitationMmPerHour = 0.0f;
+}
+
+void AAeroDisasterActor::UpdateLifecycle()
+{
+	const UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	double Now = 0.0;
+	if (const UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>())
+	{
+		Now = Clock->GetSimulationSeconds();
+	}
+
+	EvaluateAt(Now);
+
+	// Logged on the tick path only, so a sensor evaluating a past instant cannot make the log flip back
+	// and forth between two phases.
 	if (Phase != LoggedPhase)
 	{
 		LoggedPhase = Phase;
@@ -211,6 +282,12 @@ FAeroEnvironmentalDelta AAeroDisasterActor::GetEnvironmentalDeltaAt(const FVecto
 	return FAeroEnvironmentalDelta();
 }
 
+float AAeroDisasterActor::GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation) const
+{
+	// The base hazard leaves the ground at ambient; each family that changes the surface overrides this.
+	return 0.0f;
+}
+
 FAeroDisasterInstance AAeroDisasterActor::MakeInstanceSnapshot() const
 {
 	FAeroDisasterInstance Snapshot;
@@ -236,7 +313,7 @@ void AAeroDisasterActor::ResetForEpisode()
 	Phase = EAeroDisasterPhase::Idle;
 	Severity = 0.0f;
 	SeverityFraction = 0.0f;
-	AffectedRadiusCm = InitialRadiusCm;
+	AffectedRadiusCm = 0.0f;
 	ElapsedSimSeconds = 0.0;
 	LoggedPhase = EAeroDisasterPhase::Idle;
 

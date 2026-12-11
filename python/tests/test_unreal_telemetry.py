@@ -13,11 +13,11 @@ from aerosentinel_schemas import GeoPoint, SensorType
 from aerosentinel_schemas.experiments import ExperimentRun, MissionPlan, SensorConfiguration
 
 
-def telemetry(tmp_path):
+def telemetry(tmp_path, sensors=(SensorType.WATER_LEVEL, SensorType.RGB)):
     plan = MissionPlan()
     models = MissionModels(plan)
     scenario = STARTERS[0].model_copy(update={"sensors": {
-        sensor: SensorConfiguration(interval_s=1) for sensor in (SensorType.WATER_LEVEL, SensorType.RGB)
+        sensor: SensorConfiguration(interval_s=1) for sensor in sensors
     }})
     run = ExperimentRun(id="run-native", scenario=scenario, plan=plan, simulator="unreal", simulator_version="test",
                         simulation_epoch=datetime(2026, 6, 1, tzinfo=timezone.utc),
@@ -114,3 +114,23 @@ def test_native_scope_frames_and_flight_altitudes(tmp_path):
     summary = report(native.run.model_copy(update={"sim_s": 3}), native.journal)
     assert summary["metrics"]["energy_pct"] == 0.5
     assert "RGB frames available in the recorded flight: 1." in summary["limitations"]
+
+
+def test_native_seismic_records_are_ingested_without_ground_truth(tmp_path):
+    native = telemetry(tmp_path, sensors=(SensorType.SEISMIC,))
+    capture(
+        native,
+        SensorType.SEISMIC,
+        1,
+        seismic={
+            "seismic_intensity_ground_truth": 0.9,
+            "seismic_intensity_measured": 0.65,
+        },
+    )
+
+    observations = native.poll(1)
+
+    assert len(observations) == 1
+    assert observations[0].sensor is SensorType.SEISMIC
+    assert observations[0].readings == {"seismic_intensity": 0.65}
+    assert by_sensor(native, 1, SensorType.SEISMIC).status == "good"

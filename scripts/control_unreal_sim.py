@@ -14,7 +14,7 @@ def main() -> None:
     parser.add_argument(
         "--bridge-directory",
         type=Path,
-        default=Path("unreal/AeroSentineal/Simulation/AgentBridge"),
+        default=Path("unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge"),
     )
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--vx", type=float, default=0.0, help="forward speed in cm/s")

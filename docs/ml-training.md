@@ -1,12 +1,12 @@
 # Training the temporal risk model from Unreal data
 
 The risk-training pipeline consumes the scalar sensor records and disaster timeline written by
-`unreal/AeroSentineal`. By default it trains one multi-label LSTM to forecast floods, fires,
+`unreal/AeroSentineal 5.8 - 5`. By default it trains one multi-label LSTM to forecast floods, fires,
 landslides, and structural damage at a sampled location.
 
 ## Generate a dataset
 
-1. Open `unreal/AeroSentineal/AeroSentineal.uproject` in Unreal Engine and run `L_AeroValley`.
+1. Open `unreal/AeroSentineal 5.8 - 5/AeroSentineal.uproject` in Unreal Engine and run `L_AeroValley`.
 2. Keep the simulation running long enough to cover the input window and forecast horizon. Scalar
    sensor components write measured values by default; their ground-truth fields are used only as
    labels.
@@ -21,9 +21,29 @@ under **Project Settings -> Game -> AeroSentinel Simulation** to change the outp
 contain continuous samples and at least one triggered event; windows without a complete future
 label horizon are excluded.
 
+For image-detection training, validate the Unreal export and build a run-disjoint YOLO dataset:
+
+```powershell
+python "unreal/AeroSentineal 5.8 - 5/Simulation/Tools/validate_dataset.py" `
+  "unreal/AeroSentineal 5.8 - 5/Simulation/Datasets"
+
+python scripts/build_unreal_yolo_dataset.py `
+  "unreal/AeroSentineal 5.8 - 5/Simulation/Datasets" `
+  runs/unreal-yolo --sensor RGB --val-fraction 0.2
+
+python -m aerosentinel.perception.train_yolo --data runs/unreal-yolo/dataset.yaml
+```
+
+The builder copies frames with their adjacent labels, retains empty labels as verified negatives,
+and assigns whole scenario runs to one split. Use multiple seeds and inspect sampled frames and boxes
+before training; this does not establish real-world detection performance.
+
 For live local monitoring, start `make api` and `make ingest-unreal` in separate terminals before
 running the Unreal level. The watcher forwards the exported observations to the API, which persists
 them, runs the scalar detection and baseline-risk pipeline, and broadcasts any resulting alerts.
+The launcher writes live records under `Saved/DarjeelingLab`; `make ingest-unreal` uses that directory
+and `darjeeling-live` by default. This live feed is separate from `Simulation/Datasets`, which is
+used by the training workflows below.
 This telemetry path is one-way. To control the kinematic Unreal simulation, use
 `aerosentinel.autonomy.unreal_bridge.UnrealAgentBridge` with the project
 `Simulation/AgentBridge/` directory. It exchanges sequenced session/step actions and observations;
@@ -44,9 +64,12 @@ proprioceptive values, not hazard labels or hazard locations; the battery drains
 and success/failure rewards are one-shot.
 
 This is a kinematic navigation/avoidance training baseline, not a camera-perception policy, physics
-flight model, ROS 2/PX4 controller, or flight-ready artifact. The Unreal C++ changes must be
-compiled and run in PIE before training. Unreal Editor/build validation has not been completed in
-this workspace, so do not treat the Python tests as proof that the Unreal project builds or runs.
+flight model, ROS 2/PX4 controller, or flight-ready artifact. Validation on Unreal Engine 5.8.4
+includes a successful Editor Development build, the
+`AeroSentinel.Bridge.QueuedLeaseRenewal` automation test, and a headless `L_AeroValley` smoke test
+that reset the live environment and completed two RL transitions with 14-value observations.
+Interactive PIE and long PPO training/evaluation have not been run; complete those checks before
+treating a trained policy as validated.
 
 Install the optional RL dependencies from the repository root (Python 3.11+):
 
@@ -54,27 +77,53 @@ Install the optional RL dependencies from the repository root (Python 3.11+):
 .\.venv\Scripts\python.exe -m pip install -e packages/schemas -e "python[rl]"
 ```
 
-Open `unreal/AeroSentineal/AeroSentineal.uproject` in Unreal Engine, let it compile the C++ module,
+Run the bridge, environment, trainer and seed-audit tests without launching Unreal:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest `
+  python\tests\test_unreal_rl_env.py `
+  python\tests\test_unreal_agent_bridge.py `
+  python\tests\test_unreal_rl_training.py -q
+```
+
+Open `unreal/AeroSentineal 5.8 - 5/AeroSentineal.uproject` in Unreal Engine, let it compile the C++ module,
 and press **Play** in `L_AeroValley`. The agent bridge auto-starts in PIE and exchanges files under
-`unreal/AeroSentineal/Simulation/AgentBridge/`. Keep PIE and the AeroSentinel simulation clock
+`unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/`. Keep PIE and the AeroSentinel simulation clock
 unpaused while training. In another terminal from the repository root, start with a short smoke run:
 
 ```powershell
 .\.venv\Scripts\python.exe -m aerosentinel.autonomy.train_unreal_rl train `
-  --timesteps 100000 `
-  --eval-episodes 2 `
+  --output runs/unreal-pytorch-ppo-smoke/aerosentinel-unreal-ppo `
+  --timesteps 1024 `
+  --rollout-steps 256 `
+  --batch-size 64 `
+  --epochs 10 `
+  --checkpoint-every 512 `
+  --eval-episodes 1 `
   --seed 42 `
+  --eval-seed 10000 `
   --device cpu
 ```
 
-Then increase `--timesteps` and evaluation episodes for experiments. The trainer saves PPO
-checkpoints under `models/`, periodic checkpoints in a sibling checkpoint directory, and held-out
-scenario seeds, episode returns, lengths, and goal success rate in a `.metrics.json` report. Evaluate an existing
-checkpoint independently with:
+The trainer implements PPO directly in PyTorch with a tanh-squashed Gaussian actor, value critic,
+generalized advantage estimation, and the clipped policy objective. It uses normalized
+four-component actions and a normalized 14-value observation, runs one live PIE instance, logs
+completed episodes, saves resumable `.pt` checkpoints, and evaluates the final model deterministically
+on the separate `--eval-seed` sequence. Increase
+`--timesteps` and evaluation episodes for experiments; tune PPO parameters only against validation
+scenarios, then reserve a new seed range for the final test. Training episode seeds and success are
+recorded in a `.monitor.csv`; the trainer rejects evaluation seeds that overlap completed training
+episodes. Install `tensorboard` before using `--tensorboard-log runs/unreal-ppo`. The metrics report
+includes training configuration, training/evaluation seeds, episode returns and lengths, and goal
+success rate. PyTorch checkpoints use the `.pt` extension. Evaluate one independently with:
+
+The trainer defaults to PyTorch's standard linear-layer initialization because orthogonal
+initialization triggered a native access violation with the installed Windows CPU PyTorch build.
+Pass `--orthogonal-init` only when that initialization has been verified on the training machine.
 
 ```powershell
 .\.venv\Scripts\python.exe -m aerosentinel.autonomy.train_unreal_rl evaluate `
-  models/aerosentinel-unreal-ppo.zip `
+  models/aerosentinel-unreal-ppo.pt `
   --episodes 20 `
   --seed 10000 `
   --device cpu
@@ -96,7 +145,7 @@ Train from the Unreal dataset:
 
 ```powershell
 python -m aerosentinel.intelligence.train_risk `
-  --data unreal/AeroSentineal/Simulation/Datasets `
+  --data "unreal/AeroSentineal 5.8 - 5/Simulation/Datasets" `
   --output models/aerosentinel-risk.pt `
   --window-steps 12 `
   --horizon-seconds 300
@@ -113,6 +162,10 @@ The command saves a PyTorch checkpoint and a sibling `.metrics.json` report. The
 contains the model weights, feature normalization, input/target names, forecast horizon, training
 configuration, and validation metrics. Use `aerosentinel.intelligence.risk_lstm.load_predictor`
 to load it and call `predict_proba` with the latest raw feature window.
+CPU training and prediction default to one PyTorch intra-op thread because this Windows/PyTorch
+environment raised native access violations in the LSTM with higher thread counts. Increase
+`--torch-threads` only after verifying the selected PyTorch build; the chosen count is recorded in
+the checkpoint metadata.
 
 Every selected hazard must have positive examples in the training split; otherwise training stops
 instead of saving a model that can only learn to predict "no event" for that class. To train a
@@ -154,9 +207,9 @@ next three days. Run the exporter with `--help` for date range and scenario opti
 
 ### Run the built-in generators
 
-The available Unreal export does not contain usable bounding-box labels or enough complete
-multi-hazard sequences for honest held-out evaluation. For repeatable pipeline checks, generate
-separate synthetic datasets and train non-deployable baselines:
+The Unreal bounding boxes are simulation proxies and do not establish detector performance on
+representative imagery. For repeatable pipeline checks, generate separate synthetic datasets and
+train non-deployable baselines:
 
 ```powershell
 python scripts/train_synthetic_risk.py `

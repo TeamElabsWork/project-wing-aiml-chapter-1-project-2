@@ -54,7 +54,7 @@ void UAeroSoilMoistureSensorComponent::CaptureSample(double SimulationSeconds)
 	const float GroundTruthMoisture = FMath::Clamp(
 		DrySoilFraction + RainContribution + FloodContribution * 0.5f,
 		0.0f, 1.0f);
-	const bool bDropped = AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout) < DropoutProbability;
+	const bool bDropped = AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout) < DropoutProbability;
 
 	TSharedRef<FJsonObject> Soil = MakeShared<FJsonObject>();
 	if (bRetained)
@@ -73,7 +73,7 @@ void UAeroSoilMoistureSensorComponent::CaptureSample(double SimulationSeconds)
 	{
 		const float MeasuredMoisture = FMath::Clamp(
 			GroundTruthMoisture + SensorBiasFraction
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltNoise) * SensorNoiseSigmaFraction,
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltNoise) * SensorNoiseSigmaFraction,
 			0.0f, 1.0f);
 		Soil->SetNumberField(TEXT("soil_moisture_fraction_measured"), MeasuredMoisture);
 

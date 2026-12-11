@@ -1,8 +1,8 @@
 {
 	"protocol": "aero.mission-bridge/1",
-	"instance": "6275FF754646B85B3DF064BF0A8E8344",
+	"instance": "B789C49A47E9859A73A5458D3CF4719D",
 	"level": "L_AeroValley",
-	"utc": "2026-12-04T05:24:10.192Z",
+	"utc": "2026-12-11T18:30:00.211Z",
 	"busy": false,
 	"records_dir": "D:/RandomShit/unreal/AeroSentineal 5.8 - 5/Simulation/Datasets",
 	"drone_id": "DRN-001",

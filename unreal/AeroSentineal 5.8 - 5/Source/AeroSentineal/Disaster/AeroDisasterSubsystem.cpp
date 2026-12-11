@@ -211,6 +211,32 @@ void UAeroDisasterSubsystem::GetEnvironmentalDeltaAt(const FVector& WorldLocatio
 	OutDelta.VisibilityLossFraction = FMath::Clamp(OutDelta.VisibilityLossFraction, 0.0f, 0.98f);
 }
 
+void UAeroDisasterSubsystem::GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation, float& OutDeltaC) const
+{
+	OutDeltaC = 0.0f;
+
+	for (const TObjectPtr<AAeroDisasterActor>& Entry : Instances)
+	{
+		if (const AAeroDisasterActor* Instance = Entry.Get())
+		{
+			OutDeltaC += Instance->GetSurfaceTemperatureDeltaCAt(WorldLocation);
+		}
+	}
+}
+
+void UAeroDisasterSubsystem::SyncToSimTime(double SimulationSeconds)
+{
+	// Every instance answers the same question the sensors are about to ask, at the same instant, so
+	// the label of a sample cannot depend on which hazard happened to tick first.
+	for (const TObjectPtr<AAeroDisasterActor>& Entry : Instances)
+	{
+		if (AAeroDisasterActor* Instance = Entry.Get())
+		{
+			Instance->EvaluateAt(SimulationSeconds);
+		}
+	}
+}
+
 bool UAeroDisasterSubsystem::FindNearestInstance(const FVector& WorldLocation, FAeroDisasterInstance& OutInstance, float& OutDistanceCm) const
 {
 	OutInstance = FAeroDisasterInstance();
@@ -264,6 +290,10 @@ void UAeroDisasterSubsystem::StartScenario(int32 Seed)
 	const UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>();
 	ScenarioStartSimSeconds = Clock ? Clock->GetSimulationSeconds() : 0.0;
 	ScenarioSeed = Seed;
+
+	// Episode, not just seed: a training run that restarts the same scenario produces records that are
+	// indistinguishable by seed alone, and an episode boundary is exactly what a consumer must not cross.
+	ScenarioEpisodeIndex = NextEpisodeIndex++;
 	if (auto* Hills = AAeroHighlandLandscape::ForWorld(World)) Hills->ResetSurfaceWater();
 	bScenarioRunning = true;
 
@@ -322,6 +352,17 @@ void UAeroDisasterSubsystem::ResetScenario(int32 Seed)
 {
 	DestroyScenarioInstances(false);
 	StartScenario(Seed);
+}
+
+void UAeroDisasterSubsystem::EndExperimentRecording(const FString& ExpectedRun)
+{
+	if (ExpectedRun.IsEmpty() || ScenarioRunId != ExpectedRun)
+	{
+		return;
+	}
+
+	ScenarioRunId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+	AeroDataset::WriteRunManifest(GetWorld());
 }
 
 float UAeroDisasterSubsystem::GetSeismicIntensityAtLocation(const FVector& Location) const

@@ -74,6 +74,7 @@ class SensorType(StrEnum):
     SOIL_MOISTURE = "soil_moisture"
     WEATHER = "weather"
     GAS = "gas"
+    SEISMIC = "seismic"
     TELEMETRY = "telemetry"
 
 

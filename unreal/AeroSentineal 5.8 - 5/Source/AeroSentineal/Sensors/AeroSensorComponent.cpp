@@ -4,6 +4,7 @@
 
 #include "Core/AeroLog.h"
 #include "Core/AeroSimClockSubsystem.h"
+#include "Disaster/AeroDisasterSubsystem.h"
 #include "EngineGlobals.h"
 #include "Drone/AeroDronePawn.h"
 #include "Drone/AeroFlightReport.h"
@@ -91,7 +92,33 @@ void UAeroSensorComponent::HandleSimTimeAdvanced(double SimulationSeconds, float
 		if (bCanCapture)
 		{
 			LastCaptureFrame = GFrameCounter;
-			CaptureSample(SimulationSeconds);
+
+			// The clock has already stepped by the whole delta, so whatever is still pending is exactly how
+			// long ago this interval's boundary was. Stamping the sample with the end of the step instead
+			// is what produced a dozen files sharing one UTC second after a stalled frame.
+			ActiveSampleSimSeconds = SimulationSeconds - PendingSimSeconds;
+
+			// A hazard caches its phase from its own tick, which runs in an order relative to the clock that
+			// nothing controls, and not at all during a manual batch step. Evaluating every instance at the
+			// sample's own instant makes the label a pure function of simulation time, so the same seed at
+			// 1x and at 60x labels the same sample identically.
+			UAeroDisasterSubsystem* Disasters = nullptr;
+			if (const UWorld* World = GetWorld())
+			{
+				Disasters = World->GetSubsystem<UAeroDisasterSubsystem>();
+			}
+			if (Disasters)
+			{
+				Disasters->SyncToSimTime(ActiveSampleSimSeconds);
+			}
+
+			CaptureSample(ActiveSampleSimSeconds);
+
+			// Leave the hazards at "now" so anything else reading them this frame sees the present.
+			if (Disasters)
+			{
+				Disasters->SyncToSimTime(SimulationSeconds);
+			}
 		}
 	}
 }

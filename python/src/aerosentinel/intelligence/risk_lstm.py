@@ -121,9 +121,18 @@ class TrainedRiskPredictor:
         }
 
 
-def load_predictor(path: str | Path, device: str = "cpu") -> TrainedRiskPredictor:
+def load_predictor(
+    path: str | Path,
+    device: str = "cpu",
+    *,
+    torch_threads: int = 1,
+) -> TrainedRiskPredictor:
     """Load an artifact created by ``aerosentinel.intelligence.train_risk``."""
+    if torch_threads < 1:
+        raise ValueError("torch_threads must be positive")
     target_device = torch.device(device)
+    if target_device.type == "cpu":
+        torch.set_num_threads(torch_threads)
     try:
         artifact = torch.load(path, map_location=target_device, weights_only=True)
     except (OSError, RuntimeError, ValueError) as exc:

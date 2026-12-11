@@ -24,7 +24,7 @@ void UAeroGasSensorComponent::CaptureSample(double SimulationSeconds)
 {
 	TSharedRef<FJsonObject> Root = AeroRecord::BuildBaseRecord(this, SimulationSeconds);
 
-	const bool bDropped = AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout) < DropoutProbability;
+	const bool bDropped = AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout) < DropoutProbability;
 
 	// Combustion and dust from live hazards add to the configured ambient background. With no hazard in
 	// range this is exactly the background, which is why the source string below distinguishes the two.
@@ -42,19 +42,19 @@ void UAeroGasSensorComponent::CaptureSample(double SimulationSeconds)
 
 	TSharedRef<FJsonObject> Gas = MakeShared<FJsonObject>();
 	Gas->SetBoolField(TEXT("dropout"), bDropped);
+	Gas->SetNumberField(TEXT("co2_ppm_ground_truth"), GroundTruthCo2);
+	Gas->SetNumberField(TEXT("pm25_ug_per_m3_ground_truth"), GroundTruthPm25);
 
 	if (!bDropped)
 	{
 		const float MeasuredCo2 = FMath::Max(0.0f, GroundTruthCo2 + Co2BiasPpm
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltCo2) * Co2SigmaPpm);
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltCo2) * Co2SigmaPpm);
 		const float MeasuredPm25 = FMath::Max(0.0f, GroundTruthPm25 + Pm25BiasUgPerM3
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltPm25) * Pm25SigmaUgPerM3);
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltPm25) * Pm25SigmaUgPerM3);
 		LastMeasuredPm25UgPerM3 = MeasuredPm25;
 		bHasMeasuredPm25 = true;
 
-		Gas->SetNumberField(TEXT("co2_ppm_ground_truth"), GroundTruthCo2);
 		Gas->SetNumberField(TEXT("co2_ppm_measured"), MeasuredCo2);
-		Gas->SetNumberField(TEXT("pm25_ug_per_m3_ground_truth"), GroundTruthPm25);
 		Gas->SetNumberField(TEXT("pm25_ug_per_m3_measured"), MeasuredPm25);
 	}
 

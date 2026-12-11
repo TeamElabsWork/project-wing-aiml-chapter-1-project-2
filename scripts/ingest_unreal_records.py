@@ -220,7 +220,7 @@ def main() -> None:
         type=Path,
         default=default_data_root,
         required=default_data_root is None,
-        help="Unreal Simulation/Datasets directory (or UNREAL_DATASET_ROOT)",
+        help="Directory containing exported Unreal sensor records (or UNREAL_DATASET_ROOT)",
     )
     parser.add_argument("--api-url", default="http://127.0.0.1:8000")
     parser.add_argument(
@@ -228,7 +228,11 @@ def main() -> None:
         default=os.getenv("AEROSENTINEL_API_KEY"),
         help="Optional X-API-Key header value (or AEROSENTINEL_API_KEY)",
     )
-    parser.add_argument("--region-id", default="region-001")
+    parser.add_argument(
+        "--region-id",
+        default=os.getenv("UNREAL_REGION_ID") or "darjeeling-live",
+        help="AeroSentinel region ID (or UNREAL_REGION_ID); defaults to darjeeling-live",
+    )
     parser.add_argument("--state-file", type=Path)
     parser.add_argument("--poll-seconds", type=float, default=2.0)
     parser.add_argument("--watch", action="store_true", help="continue polling for new sensor records")

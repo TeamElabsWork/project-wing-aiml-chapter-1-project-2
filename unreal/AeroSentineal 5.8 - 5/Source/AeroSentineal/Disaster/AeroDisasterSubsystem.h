@@ -88,6 +88,26 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Aero|Disaster")
 	void GetEnvironmentalDeltaAt(const FVector& WorldLocation, FAeroEnvironmentalDelta& OutDelta) const;
 
+	/**
+	 * Sum of every instance's SURFACE temperature change at a world point, Celsius.
+	 *
+	 * Distinct from GetEnvironmentalDeltaAt, which is the air a sensor sits in. Burning ground is
+	 * hundreds of degrees hotter than the air a metre above it, and a thermal camera images the surface,
+	 * so the two fields cannot be the same number: a thermal frame built from the air field understates
+	 * a fire by an order of magnitude, and one built from pixel brightness does not see the hazard at
+	 * all unless it happens to be bright in visible light.
+	 */
+	void GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation, float& OutDeltaC) const;
+
+	/**
+	 * Evaluate every live instance at an explicit simulation instant.
+	 *
+	 * A sensor calls this before taking a sample so its label describes the instant of the sample, not
+	 * whatever the last hazard tick happened to leave behind. This is what makes a label a pure function
+	 * of simulation time, and therefore reproducible across frame rates and across a manual batch step.
+	 */
+	void SyncToSimTime(double SimulationSeconds);
+
 	/** Nearest instance that is not Idle or Terminated. */
 	UFUNCTION(BlueprintPure, Category = "Aero|Disaster")
 	bool FindNearestInstance(const FVector& WorldLocation, FAeroDisasterInstance& OutInstance, float& OutDistanceCm) const;
@@ -137,16 +157,17 @@ public:
 	FString GetScenarioRunId() const { return ScenarioRunId; }
 
 	/** Detach subsequent autonomous captures after the external experiment owner releases its lease. */
-	void EndExperimentRecording(const FString& ExpectedRun)
-	{
-		if (!ExpectedRun.IsEmpty() && ScenarioRunId == ExpectedRun)
-		{
-			ScenarioRunId = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-		}
-	}
+	void EndExperimentRecording(const FString& ExpectedRun);
 
 	UFUNCTION(BlueprintPure, Category = "Aero|Disaster")
 	int32 GetScenarioSeed() const { return ScenarioSeed; }
+
+	/**
+	 * 0-based count of scenario starts in this play session. Two episodes can share a run id, and a
+	 * record that carries only the seed cannot be told apart from its predecessor; this is the split key.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Aero|Disaster")
+	int32 GetScenarioEpisodeIndex() const { return ScenarioEpisodeIndex; }
 
 	/** Spawn the seeded scenario automatically when play begins. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster")
@@ -206,6 +227,13 @@ private:
 
 	UPROPERTY()
 	int32 ScenarioSeed = 0;
+
+	UPROPERTY()
+	int32 ScenarioEpisodeIndex = 0;
+
+	/** Episodes started so far in this session; becomes the next ScenarioEpisodeIndex. */
+	UPROPERTY()
+	int32 NextEpisodeIndex = 0;
 
 	UPROPERTY()
 	FString ScenarioRunId;

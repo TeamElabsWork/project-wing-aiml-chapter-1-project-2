@@ -11,6 +11,7 @@
 #include "Disaster/AeroDisasterSubsystem.h"
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "HAL/PlatformTime.h"
 #include "Kismet/GameplayStatics.h"
@@ -731,9 +732,25 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 
 	FString Serialized;
 	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Serialized);
-	FJsonSerializer::Serialize(Root, Writer);
+	if (!FJsonSerializer::Serialize(Root, Writer))
+	{
+		Writer->Close();
+		UE_LOG(LogAeroSentinel, Error, TEXT("Failed to serialize agent bridge observation for step %d"), Step);
+		return;
+	}
+	Writer->Close();
 
-	FFileHelper::SaveStringToFile(Serialized, *GetObservationFilePath());
+	const FString ObservationPath = GetObservationFilePath();
+	const FString PendingPath = ObservationPath + TEXT(".tmp");
+	if (!FFileHelper::SaveStringToFile(
+		Serialized,
+		*PendingPath,
+		FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+		|| !IFileManager::Get().Move(*ObservationPath, *PendingPath))
+	{
+		IFileManager::Get().Delete(*PendingPath);
+		UE_LOG(LogAeroSentinel, Error, TEXT("Failed to publish agent bridge observation %s"), *ObservationPath);
+	}
 }
 
 #if WITH_DEV_AUTOMATION_TESTS

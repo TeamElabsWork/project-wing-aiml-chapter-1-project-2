@@ -1,8 +1,14 @@
 """A4: FastAPI service. Run with ``uvicorn aerosentinel.api.app:app``."""
 from __future__ import annotations
 
+import asyncio
+import logging
+import math
 import os
 import secrets
+from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 from aerosentinel_schemas import (
@@ -13,6 +19,7 @@ from aerosentinel_schemas import (
     HazardType,
     Observation,
     RiskScore,
+    Severity,
     SensorType,
     utcnow,
 )
@@ -30,9 +37,10 @@ from aerosentinel.api.monitoring import (
     measured_valley_rain,
     monitoring_regions,
 )
-from aerosentinel.ingestion.pipeline import ingest_observations
+from aerosentinel.ingestion.deadletter import DeadLetterQueue, ingest_with_dead_letter, replay_dead_letters
 from aerosentinel.intelligence.image_anomaly import ImageAnomalyDetector
 from aerosentinel.intelligence.mission_models import MissionModels, StoredImageDetector
+from aerosentinel.intelligence.notifications import JsonlNotifier, NotifyingAlertEngine, WebhookNotifier
 from aerosentinel.intelligence.processor import ObservationProcessor
 from aerosentinel.intelligence.trend import detect_zone_anomalies
 from aerosentinel.storage.experiments import ExperimentJournal
@@ -41,6 +49,7 @@ from aerosentinel.storage.repository import PostgresRepository, Repository, SQLi
 
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
+logger = logging.getLogger(__name__)
 
 API_KEY_HEADER = "x-api-key"
 OPEN_PATHS = {"/health", "/docs", "/redoc", "/openapi.json"}
@@ -48,6 +57,15 @@ OPEN_PATHS = {"/health", "/docs", "/redoc", "/openapi.json"}
 
 def _key_matches(expected: str, supplied: str | None) -> bool:
     return supplied is not None and secrets.compare_digest(supplied.encode(), expected.encode())
+
+
+def _configured_notifiers() -> list[JsonlNotifier | WebhookNotifier]:
+    notifiers: list[JsonlNotifier | WebhookNotifier] = []
+    if webhook_url := os.getenv("AEROSENTINEL_ALERT_WEBHOOK_URL"):
+        notifiers.append(WebhookNotifier(webhook_url))
+    if jsonl_path := os.getenv("AEROSENTINEL_ALERT_JSONL_PATH"):
+        notifiers.append(JsonlNotifier(jsonl_path))
+    return notifiers
 
 
 class AlertStream:
@@ -88,9 +106,63 @@ def create_app(repo: Repository | None = None) -> FastAPI:
     )
     images = create_image_store_from_env()
     service = ExperimentService(ExperimentJournal(experiment_path), images)
-    app = FastAPI(title="AeroSentinel API", version=SCHEMA_VERSION, lifespan=service.lifespan)
+    if repo is not None:
+        dead_letter_path = os.getenv("AEROSENTINEL_DLQ_PATH", ":memory:")
+    else:
+        dead_letter_path = os.getenv(
+            "AEROSENTINEL_DLQ_PATH",
+            str(Path.home() / ".aerosentinel" / "dead-letters.sqlite3"),
+        )
+    dead_letters = DeadLetterQueue(dead_letter_path)
+    try:
+        replay_interval_s = float(os.getenv("AEROSENTINEL_DLQ_REPLAY_INTERVAL_S", "5"))
+        resolve_after_s = float(os.getenv("AEROSENTINEL_ALERT_RESOLVE_AFTER_SECONDS", "21600"))
+    except ValueError as exc:
+        dead_letters.close()
+        raise ValueError("dead-letter replay interval and alert resolution age must be numbers") from exc
+    if (
+        not math.isfinite(replay_interval_s)
+        or not math.isfinite(resolve_after_s)
+        or replay_interval_s <= 0
+        or resolve_after_s <= 0
+    ):
+        dead_letters.close()
+        raise ValueError("dead-letter replay interval and alert resolution age must be finite and positive")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async def recovery_worker() -> None:
+            while True:
+                await asyncio.sleep(replay_interval_s)
+                try:
+                    replay = replay_dead_letters(repository, dead_letters)
+                    if replay.observations:
+                        _, alerts = app.state.processor.process(
+                            replay.observations,
+                            inference_errors=[],
+                        )
+                        for alert in alerts:
+                            await app.state.alert_stream.publish(alert)
+                    for region_id in repository.regions():
+                        for alert in app.state.processor.alerts.resolve_stale(region_id):
+                            await app.state.alert_stream.publish(alert)
+                except Exception:
+                    logger.exception("Background ingestion recovery or alert resolution failed")
+
+        async with service.lifespan(app):
+            worker = asyncio.create_task(recovery_worker(), name="aerosentinel-recovery")
+            try:
+                yield
+            finally:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+                dead_letters.close()
+
+    app = FastAPI(title="AeroSentinel API", version=SCHEMA_VERSION, lifespan=lifespan)
     install_experiments(app, service)
     app.state.repo = repository
+    app.state.dead_letters = dead_letters
     app.state.valley_weather_patrol = None
     app.state.alert_stream = AlertStream()
     app.state.image_store = images
@@ -116,11 +188,27 @@ def create_app(repo: Repository | None = None) -> FastAPI:
         anomaly_detector = ImageAnomalyDetector(model_dir)
     if ingest_detector == "yolo":
         models = MissionModels(MissionPlan(detector="yolo"), has_images=True)
+        alerts = NotifyingAlertEngine(
+            repository,
+            _configured_notifiers(),
+            min_severity=Severity.WARNING,
+            resolve_after=timedelta(seconds=resolve_after_s),
+        )
         app.state.processor = ObservationProcessor(
-            repository, detector=StoredImageDetector(models.detector, app.state.image_store), images=app.state.image_store,anomaly_detector=anomaly_detector
+            repository,
+            detector=StoredImageDetector(models.detector, app.state.image_store),
+            alerts=alerts,
+            images=app.state.image_store,
+            anomaly_detector=anomaly_detector,
         )
     elif ingest_detector == "threshold":
-        app.state.processor = ObservationProcessor(repository)
+        alerts = NotifyingAlertEngine(
+            repository,
+            _configured_notifiers(),
+            min_severity=Severity.WARNING,
+            resolve_after=timedelta(seconds=resolve_after_s),
+        )
+        app.state.processor = ObservationProcessor(repository, alerts=alerts)
     else:
         raise ValueError("AEROSENTINEL_INGEST_DETECTOR must be threshold or yolo")
 
@@ -345,7 +433,7 @@ def create_app(repo: Repository | None = None) -> FastAPI:
             ) from exc
     @app.post("/observations")
     async def ingest(rows: list[Any]) -> dict[str, Any]:
-        report = ingest_observations(rows, repository)
+        report = ingest_with_dead_letter(rows, repository, dead_letters, source="api")
         for observation in reversed(report.observations):
             if measured_valley_rain(observation) is not None:
                 app.state.valley_weather_patrol = observation.patrol_id
@@ -356,6 +444,7 @@ def create_app(repo: Repository | None = None) -> FastAPI:
             await app.state.alert_stream.publish(alert)
         return {
             "accepted": report.accepted,
+            "deferred": report.deferred,
             "rejected": report.rejected,
             "risk_scores": len(risks),
             "alerts": len(alerts),

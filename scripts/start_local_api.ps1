@@ -9,6 +9,10 @@ if (!(Test-Path -LiteralPath $python)) {
     throw 'Create the repository .venv and install the Python packages first.'
 }
 
+if ([string]::IsNullOrWhiteSpace($env:AEROSENTINEL_UNREAL_BRIDGE_DIR)) {
+    $env:AEROSENTINEL_UNREAL_BRIDGE_DIR = Join-Path $root 'unreal\AeroSentineal 5.8 - 5\Simulation\AgentBridge'
+}
+
 $data = Join-Path $root 'data'
 New-Item -ItemType Directory -Path $data -Force | Out-Null
 Remove-Item Env:DATABASE_URL, Env:OBJECT_STORE_URL -ErrorAction SilentlyContinue

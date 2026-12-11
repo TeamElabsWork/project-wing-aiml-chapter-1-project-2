@@ -52,7 +52,7 @@ public:
 
 	/** The only place the severity thresholds live. */
 	UFUNCTION(BlueprintPure, Category = "Aero|Disaster|Structure")
-	static EAeroDamageState DamageStateForSeverity(float InSeverityFraction);
+	static EAeroDamageState DamageStateForSeverity(float InSeverity);
 
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
 

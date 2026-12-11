@@ -38,6 +38,50 @@ namespace
 		}
 		return FullName;
 	}
+
+	int32 GetNoiseScenarioSeed(const UAeroSensorComponent* Sensor)
+	{
+		const UWorld* World = Sensor ? Sensor->GetWorld() : nullptr;
+		const UAeroDisasterSubsystem* Disasters = World
+			? World->GetSubsystem<UAeroDisasterSubsystem>()
+			: nullptr;
+		return Disasters ? Disasters->GetScenarioSeed() : 0;
+	}
+
+	uint32 MakeNoiseSeed(const UAeroSensorComponent* Sensor, double SimulationSeconds, int32 ChannelSalt)
+	{
+		const int32 SampleIndex = Sensor ? Sensor->SampleCount : 0;
+		const int64 TimeKey = FMath::RoundToInt64(SimulationSeconds * 100.0);
+		uint32 Seed = HashCombine(GetTypeHash(GetNoiseScenarioSeed(Sensor)), GetTypeHash(SampleIndex));
+		Seed = HashCombine(Seed, GetTypeHash(TimeKey));
+		return HashCombine(Seed, GetTypeHash(ChannelSalt));
+	}
+
+	bool SerializeRecord(const TSharedRef<FJsonObject>& Record, FString& OutSerialized)
+	{
+		const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&OutSerialized);
+		const bool bSerialized = FJsonSerializer::Serialize(Record, Writer);
+		Writer->Close();
+		return bSerialized;
+	}
+
+	FString SaveSerializedRecord(const FString& Serialized, const FString& Directory, const FString& BaseFileName)
+	{
+		IFileManager::Get().MakeDirectory(*Directory, true);
+
+		const FString RecordPath = FPaths::Combine(Directory, BaseFileName + TEXT(".json"));
+		const FString PendingPath = RecordPath + TEXT(".tmp");
+		if (!FFileHelper::SaveStringToFile(Serialized, *PendingPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
+			|| !IFileManager::Get().Move(*RecordPath, *PendingPath))
+		{
+			IFileManager::Get().Delete(*PendingPath);
+			UE_LOG(LogAeroSentinel, Error, TEXT("Failed to write sensor record %s"), *RecordPath);
+			return FString();
+		}
+
+		return RecordPath;
+	}
 }
 
 namespace AeroRecord
@@ -109,8 +153,10 @@ namespace AeroRecord
 		{
 			if (const UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>())
 			{
+				// The sample's OWN instant, not the clock's current one: a step that crossed several capture
+				// intervals would otherwise name every one of those samples after the same second.
 				// ISO-8601 carries ':' characters, which Windows rejects in a filename.
-				const FDateTime Utc = Clock->GetSimulationUtc();
+				const FDateTime Utc = Clock->GetUtcAtSimSeconds(Sensor->GetActiveSampleSimSeconds());
 				TimestampToken = FString::Printf(TEXT("%04d%02d%02dT%02d%02d%02d"),
 					Utc.GetYear(), Utc.GetMonth(), Utc.GetDay(),
 					Utc.GetHour(), Utc.GetMinute(), Utc.GetSecond());
@@ -166,6 +212,7 @@ namespace AeroRecord
 
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetStringField(TEXT("schema"), TEXT("aero.sensor_record/1"));
+		Root->SetStringField(TEXT("scenario_engine_version"), AeroDataset::GetScenarioEngineVersion());
 		Root->SetStringField(TEXT("drone_id"), Settings ? Settings->DroneId : TEXT("DRN-001"));
 		Root->SetStringField(TEXT("sensor"), Sensor ? Sensor->SensorName : TEXT("Unknown"));
 		Root->SetNumberField(TEXT("skipped_captures_total"), Sensor ? Sensor->SkippedCaptureCount : 0);
@@ -182,6 +229,7 @@ namespace AeroRecord
 		if (Disasters)
 		{
 			Root->SetNumberField(TEXT("scenario_seed"), Disasters->GetScenarioSeed());
+			Root->SetNumberField(TEXT("scenario_episode"), Disasters->GetScenarioEpisodeIndex());
 			Root->SetNumberField(TEXT("scenario_elapsed_s"), SimulationSeconds - Disasters->GetScenarioStartSimSeconds());
 		}
 
@@ -352,54 +400,42 @@ namespace AeroRecord
 	FString SaveRecord(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName)
 	{
 		FString Serialized;
-		const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
-			TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Serialized);
-		FJsonSerializer::Serialize(Record, Writer);
-		Writer->Close();
-
-		IFileManager::Get().MakeDirectory(*Directory, true);
-
-		const FString RecordPath = FPaths::Combine(Directory, BaseFileName + TEXT(".json"));
-		const FString PendingPath = RecordPath + TEXT(".tmp");
-		if (!FFileHelper::SaveStringToFile(Serialized, *PendingPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM)
-			|| !IFileManager::Get().Move(*RecordPath, *PendingPath))
+		if (!SerializeRecord(Record, Serialized))
 		{
-			IFileManager::Get().Delete(*PendingPath);
-			UE_LOG(LogAeroSentinel, Error, TEXT("Failed to write sensor record %s"), *RecordPath);
+			UE_LOG(LogAeroSentinel, Error, TEXT("Failed to serialize sensor record %s"), *BaseFileName);
 			return FString();
 		}
-
-		return RecordPath;
+		return SaveSerializedRecord(Serialized, Directory, BaseFileName);
 	}
 
 	void SaveRecordAsync(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName)
 	{
-		Async(EAsyncExecution::ThreadPool, [Record, Directory, BaseFileName]()
+		FString Serialized;
+		if (!SerializeRecord(Record, Serialized))
 		{
-			SaveRecord(Record, Directory, BaseFileName);
-		});
+			UE_LOG(LogAeroSentinel, Error, TEXT("Failed to serialize sensor record %s"), *BaseFileName);
+			return;
+		}
+
+		Async(EAsyncExecution::ThreadPool,
+			[Serialized = MoveTemp(Serialized), Directory, BaseFileName]()
+			{
+				SaveSerializedRecord(Serialized, Directory, BaseFileName);
+			});
 	}
 
-	float GaussianSample(int32 SampleIndex, double SimulationSeconds, int32 ChannelSalt)
+	float GaussianSample(const UAeroSensorComponent* Sensor, double SimulationSeconds, int32 ChannelSalt)
 	{
-		const int32 TimeKey = (int32)FMath::RoundToInt(SimulationSeconds * 100.0);
-		int32 Seed = HashCombine(GetTypeHash(SampleIndex), GetTypeHash(TimeKey));
-		Seed = HashCombine(Seed, GetTypeHash(ChannelSalt));
-
 		// Box-Muller: two uniforms in, one standard normal out.
-		FRandomStream Stream(Seed);
+		FRandomStream Stream(static_cast<int32>(MakeNoiseSeed(Sensor, SimulationSeconds, ChannelSalt)));
 		const float Uniform1 = FMath::Max(Stream.GetFraction(), 1.0e-6f);
 		const float Uniform2 = Stream.GetFraction();
 		return FMath::Sqrt(-2.0f * FMath::Loge(Uniform1)) * FMath::Cos(2.0f * PI * Uniform2);
 	}
 
-	float DeterministicFraction(int32 SampleIndex, double SimulationSeconds, int32 ChannelSalt)
+	float DeterministicFraction(const UAeroSensorComponent* Sensor, double SimulationSeconds, int32 ChannelSalt)
 	{
-		const int32 TimeKey = (int32)FMath::RoundToInt(SimulationSeconds * 100.0);
-		int32 Seed = HashCombine(GetTypeHash(SampleIndex), GetTypeHash(TimeKey));
-		Seed = HashCombine(Seed, GetTypeHash(ChannelSalt));
-
-		FRandomStream Stream(Seed);
+		FRandomStream Stream(static_cast<int32>(MakeNoiseSeed(Sensor, SimulationSeconds, ChannelSalt)));
 		return Stream.GetFraction();
 	}
 }

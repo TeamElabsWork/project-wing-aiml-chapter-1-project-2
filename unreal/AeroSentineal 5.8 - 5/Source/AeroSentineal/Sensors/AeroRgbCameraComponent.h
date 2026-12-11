@@ -67,6 +67,20 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Sensor")
 	bool bWriteYoloLabels = true;
 
+	/**
+	 * Write a semantic-segmentation mask beside each frame: one grayscale PNG where 0 is background and a
+	 * pixel value of (label class index + 1) marks that hazard's projected ground footprint.
+	 *
+	 * Colour is not used as the carrier because an 8-bit index survives every encoder and every
+	 * resampling step unchanged, and because it is the representation a segmentation trainer reads.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Sensor")
+	bool bWriteSegmentationMasks = true;
+
+	/** How many points a footprint polygon is sampled at before it is rasterised into the mask. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Sensor", meta = (ClampMin = "8", ClampMax = "128"))
+	int32 MaskPolygonSteps = 24;
+
 	UFUNCTION(BlueprintPure, Category = "Aero|Sensor")
 	UTextureRenderTarget2D* GetRenderTarget() const { return RenderTarget; }
 
@@ -85,11 +99,26 @@ protected:
 	 * Returns the YOLO body of the label file. Runs synchronously at capture time, against the same
 	 * instant the frame is rendered, so a box can never describe a later pose than its image: the
 	 * capture context travels inside the record instead of being re-read when the readback lands.
+	 *
+	 * Also rasterises the visible footprints into OutMaskPixels, a MaskSize image of label class indices
+	 * offset by one so zero is background. Built in the same pass as the boxes, from the same projected
+	 * points, so the two annotations of one frame cannot describe different geometry.
 	 */
-	FString BuildImageAnnotations(TSharedRef<class FJsonObject> Record, const FString& LabelPath) const;
+	FString BuildImageAnnotations(TSharedRef<class FJsonObject> Record, const FString& LabelPath,
+		TArray64<FColor>& OutMaskPixels, FIntPoint& OutMaskSize) const;
 
 	/** Pinhole projection of a world point to normalised image space. False when outside the frame. */
 	bool ProjectToImage(const FVector& WorldPoint, FVector2D& OutNormalised) const;
+
+	/**
+	 * Same projection without the frame test: false only when the point is at or behind the near plane.
+	 * A footprint that runs off the edge of the image still has to produce a polygon to clip against it.
+	 */
+	bool ProjectToImagePlane(const FVector& WorldPoint, FVector2D& OutNormalised) const;
+
+	/** Scanline-fill one convex-or-concave polygon into the mask, in image pixels. */
+	static void RasteriseMaskPolygon(TArray64<FColor>& Mask, const FIntPoint& MaskSize,
+		const TArray<FVector2D>& PixelPoints, uint8 Value);
 
 private:
 	TArray<TWeakPtr<FImageWriteTask>> PendingImages;

@@ -12,7 +12,7 @@ from aerosentinel_schemas.experiments import ScenarioDefinition
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenario", type=Path, help="Scenario Studio JSON export")
-    parser.add_argument("--directory", type=Path, default=Path("unreal/AeroSentineal/Simulation/AgentBridge"))
+    parser.add_argument("--directory", type=Path, default=Path("unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge"))
     parser.add_argument("--run-id", default=new_id("unreal"))
     parser.add_argument("--step-seconds", type=float, default=0, help="Simulated seconds to advance under the local agent")
     args = parser.parse_args()

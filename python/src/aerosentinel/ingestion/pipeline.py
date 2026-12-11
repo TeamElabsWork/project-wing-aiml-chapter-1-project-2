@@ -13,6 +13,7 @@ from aerosentinel.storage.repository import Repository
 @dataclass
 class IngestReport:
     accepted: int = 0
+    deferred: int = 0
     rejected: list[dict[str, int | str]] = field(default_factory=list)
     observations: list[Observation] = field(default_factory=list)
 

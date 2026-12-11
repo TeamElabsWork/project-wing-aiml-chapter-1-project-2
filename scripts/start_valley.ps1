@@ -17,7 +17,7 @@ param(
     [ValidateRange(0, 10000)][int]$ProfileFrames = 0
 )
 $ErrorActionPreference = 'Stop'
-$project = (Resolve-Path (Join-Path $PSScriptRoot '../unreal/AeroSentineal/AeroSentineal.uproject')).Path
+$project = (Resolve-Path (Join-Path $PSScriptRoot '../unreal/AeroSentineal 5.8 - 5/AeroSentineal.uproject')).Path
 $projectDirectory = Split-Path $project
 if ($InEditor -and ($Offscreen -or $ProfileFrames)) {
     throw 'Offscreen and ProfileFrames require a standalone game.'

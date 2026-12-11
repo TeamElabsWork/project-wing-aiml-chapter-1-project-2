@@ -45,6 +45,34 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Fire")
 	float SmokeRadiusMultiplier = 2.2f;
 
+	/**
+	 * Head-fire rate of spread at full severity in still air, cm/s.
+	 *
+	 * The burning front advances into unburnt fuel at a rate the fire itself sets, not by being scaled
+	 * outward from a radius. Roughly 1.7 km/h at its peak - a moderate surface fire in dry fuel.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Fire")
+	float PeakHeadSpreadCmPerSec = 47.0f;
+
+	/**
+	 * Fractional increase in spread rate per m/s of wind.
+	 *
+	 * Wind is the dominant driver of a surface fire's spread: it tilts the flame into unburnt fuel and
+	 * carries embers ahead of the front. 0.12 makes a 10 m/s wind roughly double the rate of spread.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Fire")
+	float WindSpreadFactorPerMps = 0.12f;
+
+	/**
+	 * Rise of the burning SURFACE above ambient at full severity at the centre, Celsius.
+	 *
+	 * Far larger than PeakTemperatureDeltaC because it is a different quantity: the air a metre above
+	 * the flames is a fraction as hot as the ground that is on fire, and a thermal camera images the
+	 * ground. This is what makes the fire visible in a radiometric frame without reference to its colour.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Fire")
+	float PeakSurfaceTemperatureDeltaC = 350.0f;
+
 	/** Light emitted at the centre at full severity, lumens. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Fire")
 	float PeakLightIntensityLumens = 20000.0f;
@@ -60,7 +88,9 @@ public:
 
 	virtual FAeroGroundTruth GetGroundTruthAtLocation(const FVector& WorldLocation) const override;
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
+	virtual float GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation) const override;
 
 protected:
 	virtual void ApplyDisasterState() override;
+	virtual float ComputeAffectedRadiusCm(float InSeverity) const override;
 };

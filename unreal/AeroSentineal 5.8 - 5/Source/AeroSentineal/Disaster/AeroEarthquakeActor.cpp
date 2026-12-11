@@ -54,9 +54,9 @@ float AAeroEarthquakeActor::GetSeismicIntensityAtLocation(const FVector& WorldLo
 	}
 
 	// Linear falloff from the epicentre outward: the near field shakes hardest, and the far field only
-	// rattles. SeverityFraction drives it so an aftershock tail decays with the rest of the life cycle.
+	// rattles. Realised severity keeps the shaking aligned with the label and configured peak.
 	const float Falloff = 1.0f - DistanceCm / Reach;
-	return FMath::Clamp(PeakSeismicIntensity * SeverityFraction * Falloff, 0.0f, 1.0f);
+	return FMath::Clamp(PeakSeismicIntensity * Severity * Falloff, 0.0f, 1.0f);
 }
 
 FAeroGroundTruth AAeroEarthquakeActor::GetGroundTruthAtLocation(const FVector& WorldLocation) const
@@ -92,7 +92,7 @@ void AAeroEarthquakeActor::ApplyDisasterState()
 		return;
 	}
 
-	const bool bVisible = SeverityFraction > KINDA_SMALL_NUMBER;
+	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 	Rupture->SetVisibility(bVisible);
 	if (!bVisible)
 	{
@@ -121,8 +121,8 @@ FAeroEnvironmentalDelta AAeroEarthquakeActor::GetEnvironmentalDeltaAt(const FVec
 	}
 
 	// No combustion and no water: a quake's atmospheric signature is dust from the rupture.
-	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * SeverityFraction * Falloff;
-	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * SeverityFraction * Falloff;
+	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * Severity * Falloff;
+	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * Severity * Falloff;
 
 	return Delta;
 }

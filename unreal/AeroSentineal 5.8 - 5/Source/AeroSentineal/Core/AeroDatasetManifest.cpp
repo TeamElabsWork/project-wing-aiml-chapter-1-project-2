@@ -66,6 +66,10 @@ namespace
 			TEXT("<DatasetRoot>/<SensorName>/<DroneId>/%s/<sensor>_<simutc>_<index>.png"), *RunId));
 		Layout->SetStringField(TEXT("labels"), FString::Printf(
 			TEXT("<DatasetRoot>/<SensorName>/<DroneId>/%s/<sensor>_<simutc>_<index>.txt - YOLO rows 'class xc yc w h' normalised to the frame; same basename as the frame; an empty file is a verified negative"), *RunId));
+		Layout->SetStringField(TEXT("segmentation_masks"), FString::Printf(
+			TEXT("<DatasetRoot>/<SensorName>/<DroneId>/%s/<sensor>_<simutc>_<index>_mask.png - 8-bit label image, 0 background, pixel value = class index + 1"), *RunId));
+		Layout->SetStringField(TEXT("radiometric_frames"), FString::Printf(
+			TEXT("<DatasetRoot>/<SensorName>/<DroneId>/%s/<sensor>_<simutc>_<index>_radiometric.png - uint16, temperature_c = raw / 100 - 40"), *RunId));
 		Layout->SetStringField(TEXT("ground_truth_timeline"), FString::Printf(
 			TEXT("<DatasetRoot>/GroundTruth/<DroneId>/%s/disaster_timeline.jsonl"), *RunId));
 		Layout->SetStringField(TEXT("manifest"), FString::Printf(TEXT("<DatasetRoot>/%s/manifest.json"), *RunId));
@@ -103,6 +107,14 @@ namespace
 		Schedule->SetArrayField(TEXT("sensors"), Sensors);
 		return Schedule;
 	}
+}
+
+FString AeroDataset::GetScenarioEngineVersion()
+{
+	// Bumped when the SEMANTICS of the truth change, not when code changes: a v2 flood depth meant a
+	// scripted fraction of the design depth, a v3 one means a waterline minus the ground under the
+	// sample. Mixing the two silently would train on two different physics without noticing.
+	return TEXT("3");
 }
 
 FString AeroDataset::GetLabelTaxonomyVersion()
@@ -161,6 +173,7 @@ FString AeroDataset::WriteRunManifest(const UWorld* World)
 
 	TSharedRef<FJsonObject> Manifest = MakeShared<FJsonObject>();
 	Manifest->SetStringField(TEXT("schema_version"), TEXT("aero.dataset_manifest/1"));
+	Manifest->SetStringField(TEXT("scenario_engine_version"), GetScenarioEngineVersion());
 	Manifest->SetStringField(TEXT("run_id"), RunId);
 	Manifest->SetStringField(TEXT("drone_id"), Settings ? Settings->DroneId : TEXT("DRN-001"));
 	Manifest->SetStringField(TEXT("written_utc"), FDateTime::UtcNow().ToIso8601());

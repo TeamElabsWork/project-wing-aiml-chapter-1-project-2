@@ -6,7 +6,7 @@ from threading import Event, Thread
 import pytest
 from aerosentinel.autonomy.mission_runtime import SIMULATION_EPOCH
 from aerosentinel.autonomy.unreal_bridge import UnrealAgentBridge, UnrealAgentObservation
-from aerosentinel.autonomy.unreal_mission import NativeWorld, UnrealMission
+from aerosentinel.autonomy.unreal_mission import NativeWorld, UnrealMission, bridge_directory
 from aerosentinel.geosim.starters import valley_starter
 from aerosentinel.intelligence.mission_models import MissionModels
 from aerosentinel.storage.experiments import ExperimentJournal
@@ -19,6 +19,18 @@ def world_status(tmp_path):
                 utc=utcnow().isoformat(), busy=False, records_dir=str(tmp_path / "data"), drone_id="DRN-001",
                 home={"lat": 27.0382314, "lon": 88.2636994, "alt_m": 1912.4}, max_speed_mps=30,
                 max_range_m=800, max_above_home_m=400, battery_pct_per_s=0.073, engine_version="test")
+
+
+def test_bridge_directory_uses_active_project_path_and_nonempty_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("AEROSENTINEL_UNREAL_BRIDGE_DIR", raising=False)
+    project = Path(__file__).resolve().parents[2] / "unreal" / "AeroSentineal 5.8 - 5"
+    assert bridge_directory() == project / "Simulation" / "AgentBridge"
+
+    monkeypatch.setenv("AEROSENTINEL_UNREAL_BRIDGE_DIR", str(tmp_path))
+    assert bridge_directory() == tmp_path
+
+    monkeypatch.setenv("AEROSENTINEL_UNREAL_BRIDGE_DIR", " ")
+    assert bridge_directory() == project / "Simulation" / "AgentBridge"
 
 
 def test_stale_world_and_wrong_level(tmp_path):

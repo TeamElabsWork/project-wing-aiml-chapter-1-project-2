@@ -22,6 +22,9 @@ class UWorld;
  */
 namespace AeroDataset
 {
+	/** Version of the scenario physics and truth semantics stamped into each dataset record. */
+	AEROSENTINEAL_API FString GetScenarioEngineVersion();
+
 	/** Version of the label taxonomy below. Changing a class name or an index changes this string. */
 	AEROSENTINEAL_API FString GetLabelTaxonomyVersion();
 

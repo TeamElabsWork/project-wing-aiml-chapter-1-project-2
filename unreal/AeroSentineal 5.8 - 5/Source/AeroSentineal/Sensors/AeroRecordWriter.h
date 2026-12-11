@@ -59,18 +59,17 @@ namespace AeroRecord
 	/** Pretty-prints and saves Directory/<BaseFileName>.json. Returns the path, or empty on failure. */
 	AEROSENTINEAL_API FString SaveRecord(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName);
 
-	/** Publishes a completed snapshot on a worker. Callers must finish populating it before dispatch. */
+	/** Serializes the completed snapshot before dispatch; only file I/O runs on a worker. */
 	AEROSENTINEAL_API void SaveRecordAsync(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName);
 
 	/**
 	 * Deterministic unit-variance gaussian for a sensor's noise model.
 	 *
-	 * Seeded from the sample index, the simulation instant and a per-channel salt, so replaying a run
-	 * reproduces every noisy reading exactly - which is what makes a measured/ground-truth pair stable
-	 * enough to train against. ChannelSalt keeps two channels of one sample independent.
+	 * Seeded from the scenario, sample index, simulation instant and per-channel salt, so replaying a
+	 * scenario reproduces its noisy readings without reusing the same noise across different seeds.
 	 */
-	AEROSENTINEAL_API float GaussianSample(int32 SampleIndex, double SimulationSeconds, int32 ChannelSalt);
+	AEROSENTINEAL_API float GaussianSample(const UAeroSensorComponent* Sensor, double SimulationSeconds, int32 ChannelSalt);
 
 	/** Deterministic uniform in [0,1) for decisions such as dropout, seeded the same way. */
-	AEROSENTINEAL_API float DeterministicFraction(int32 SampleIndex, double SimulationSeconds, int32 ChannelSalt);
+	AEROSENTINEAL_API float DeterministicFraction(const UAeroSensorComponent* Sensor, double SimulationSeconds, int32 ChannelSalt);
 }

@@ -125,3 +125,13 @@ FString UAeroSimClockSubsystem::GetSimulationUtcIso8601() const
 {
 	return GetSimulationUtc().ToIso8601();
 }
+
+FDateTime UAeroSimClockSubsystem::GetUtcAtSimSeconds(double InSimulationSeconds) const
+{
+	return StartUtc + FTimespan::FromSeconds(InSimulationSeconds);
+}
+
+FString UAeroSimClockSubsystem::GetIso8601AtSimSeconds(double InSimulationSeconds) const
+{
+	return GetUtcAtSimSeconds(InSimulationSeconds).ToIso8601();
+}

@@ -64,15 +64,19 @@ public:
 
 	// ---------------------------------------------------------------- Geo
 
-	/** Use the Darjeeling training landscape and geographic origin when playing L_AeroValley. */
+	/** Spawn the Darjeeling training landscape when playing L_AeroValley. */
 	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Geo")
 	bool bDarjeelingHighlands = true;
 
-	/** WGS84 latitude of the training landscape's origin. */
+	/** Apply the configured WGS84 origin to the world's GeoReferencingSystem at game start. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Geo")
+	bool bUseConfiguredGeographicOrigin = true;
+
+	/** WGS84 latitude of the Unreal world origin. */
 	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Geo")
 	double OriginLatitude = 0.0;
 
-	/** WGS84 longitude of the training landscape's origin. */
+	/** WGS84 longitude of the Unreal world origin. */
 	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Geo")
 	double OriginLongitude = 0.0;
 

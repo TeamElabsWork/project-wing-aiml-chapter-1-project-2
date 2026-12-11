@@ -47,6 +47,28 @@ def test_ingestion_generates_risk_and_alerts_for_dashboard():
     assert client.get("/regions/region-001/alerts").json()
 
 
+def test_seismic_observation_is_accepted_and_filterable_through_api():
+    client = TestClient(create_app(InMemoryRepository()))
+    timestamp = datetime(2026, 11, 29, tzinfo=timezone.utc)
+    seismic = _observation(timestamp, water_depth=0.0).model_copy(update={
+        "id": "obs-seismic-1",
+        "sensor": SensorType.SEISMIC,
+        "readings": {"seismic_intensity": 0.65},
+    })
+
+    response = client.post("/observations", json=[seismic.model_dump(mode="json")])
+
+    assert response.status_code == 200
+    assert response.json()["accepted"] == 1
+    results = client.get(
+        "/regions/region-001/observations",
+        params={"sensor": "seismic"},
+    ).json()
+    assert len(results) == 1
+    assert results[0]["sensor"] == "seismic"
+    assert results[0]["readings"] == {"seismic_intensity": 0.65}
+
+
 def test_anomaly_endpoint_returns_timestamped_zone_events():
     repository = InMemoryRepository()
     start = datetime(2026, 11, 29, tzinfo=timezone.utc)

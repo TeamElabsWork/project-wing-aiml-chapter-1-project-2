@@ -30,7 +30,8 @@ from aerosentinel.storage.image_store import ImageStore, ImageStoreError
 DIRECTORIES = {
     SensorType.WATER_LEVEL: "WaterLevel", SensorType.SOIL_MOISTURE: "SoilMoisture",
     SensorType.WEATHER: "Weather", SensorType.RAINFALL: "Rainfall", SensorType.GAS: "Gas",
-    SensorType.RGB: "RGB", SensorType.THERMAL: "Thermal", SensorType.TELEMETRY: "Telemetry",
+    SensorType.SEISMIC: "Seismic", SensorType.RGB: "RGB", SensorType.THERMAL: "Thermal",
+    SensorType.TELEMETRY: "Telemetry",
 }
 # Native thermal measures ambient air. Its false-colour frame contains no calibrated surface temperature.
 NATIVE_CHANNELS = {

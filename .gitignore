@@ -1,12 +1,40 @@
-__pycache__/
-*.pyc
+# Python environments, bytecode, and test output
 .venv/
+venv/
+.python/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+build/
+*.egg-info/
+
+# Local environment values; keep the template
 .env
+.env.*
+!.env.example
+
+# Local data and model outputs
 runs/
 *.pt
 data/
+
+# Frontend dependencies and generated output
 node_modules/
 dashboard/dist/
+dashboard/coverage/
+*.tsbuildinfo
+npm-debug.log*
+
+# Local logs and operating-system metadata
+*.log
+.DS_Store
+Thumbs.db
+
 # Unreal Engine
 unreal/**/Build/
 unreal/**/Binaries/
@@ -38,6 +66,12 @@ unreal/**/*.VC.db
 unreal/**/*.suo
 unreal/**/*.opensdf
 unreal/**/*.sdf
+
+# Generated Unreal simulation datasets
+/unreal/AeroSentineal 5.8 - 5/Simulation/Datasets/
+/unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/action.json
+/unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/observation.json
+/unreal/AeroSentineal 5.8 - 5/Simulation/AgentBridge/status.json
 
 # Legacy Unity checkout
 unity/**/[Ll]ibrary/

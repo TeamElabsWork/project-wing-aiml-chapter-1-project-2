@@ -1,6 +1,7 @@
 """Gymnasium environment for simulation-only Unreal drone control."""
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,7 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         bridge_directory: str | Path,
         *,
         bridge_timeout_seconds: float = 5.0,
+        bridge_poll_interval_seconds: float = 0.02,
         max_speed_cm_s: float = 3_000.0,
         max_yaw_rate_deg_s: float = 120.0,
     ) -> None:
@@ -56,6 +58,7 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         self.bridge = UnrealAgentBridge(
             bridge_directory,
             timeout_seconds=bridge_timeout_seconds,
+            poll_interval_seconds=bridge_poll_interval_seconds,
             max_speed_cm_s=max_speed_cm_s,
             max_yaw_rate_deg_s=max_yaw_rate_deg_s,
         )
@@ -67,6 +70,7 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
             dtype=np.float32,
         )
         self._episode_done = True
+        self._scenario_seed: int | None = None
 
     def reset(
         self,
@@ -74,6 +78,10 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
+        if seed is not None and (
+            not isinstance(seed, int) or isinstance(seed, bool) or seed < 0
+        ):
+            raise ValueError("seed must be a non-negative integer")
         super().reset(seed=seed)
         if options:
             raise ValueError("UnrealDroneEnv does not support reset options")
@@ -84,11 +92,14 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         )
         try:
             observation = self.bridge.reset(seed=scenario_seed)
+            policy_observation = self._to_policy_observation(observation)
+            info = self._info(observation, scenario_seed)
         except (OSError, TimeoutError, ValueError, RuntimeError):
             self._episode_done = True
             raise
+        self._scenario_seed = scenario_seed
         self._episode_done = False
-        return self._to_policy_observation(observation), self._info(observation, scenario_seed)
+        return policy_observation, info
 
     def step(
         self,
@@ -100,10 +111,11 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         if command.shape != (4,) or not np.isfinite(command).all():
             raise ValueError("action must contain four finite values")
         command = np.clip(command, -1.0, 1.0)
-        velocity = command[:3] * self.max_speed_cm_s
-        speed = float(np.linalg.norm(velocity))
+        velocity = command[:3].astype(np.float64) * self.max_speed_cm_s
+        speed = math.sqrt(sum(float(component) * float(component) for component in velocity))
         if speed > self.max_speed_cm_s:
-            velocity *= self.max_speed_cm_s / speed
+            # Leave a tiny margin for the bridge's independent floating-point norm check.
+            velocity *= self.max_speed_cm_s * (1.0 - 1e-12) / speed
 
         try:
             observation = self.bridge.step(
@@ -112,16 +124,18 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
                 float(velocity[2]),
                 float(command[3] * self.max_yaw_rate_deg_s),
             )
+            policy_observation = self._to_policy_observation(observation)
+            info = self._info(observation, self._scenario_seed)
         except (OSError, TimeoutError, ValueError, RuntimeError):
             self._episode_done = True
             raise
         self._episode_done = observation.done
         return (
-            self._to_policy_observation(observation),
+            policy_observation,
             float(observation.reward),
             observation.terminated,
             observation.truncated,
-            self._info(observation),
+            info,
         )
 
     def close(self) -> None:

@@ -29,9 +29,28 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide")
 	FVector SlideDirection = FVector(-1.0f, 0.0f, 0.0f);
 
-	/** How far the debris front travels between trigger and full severity, cm. */
+	/**
+	 * Cap on how far the debris front may travel, cm.
+	 *
+	 * The actual run-out is set by the drop the slope allows; this only bounds it, and is also the answer
+	 * when there is no landscape to fail onto.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide")
 	float SlideDistanceCm = 6000.0f;
+
+	/**
+	 * Angle of reach: the gradient from the crest of the failure to the toe of the debris, degrees.
+	 *
+	 * Run-out is not a free parameter. A mass that drops H metres down a slope stops roughly H / tan(angle)
+	 * out, because that is where the energy budget of the descent is spent on friction and internal
+	 * collision. 30 degrees is a typical debris-flow value; 45 would be a rock fall that stops short.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide", meta = (ClampMin = "5.0", ClampMax = "60.0"))
+	float TravelAngleDeg = 30.0f;
+
+	/** How far downslope the terrain is probed for the toe of the failure, cm. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide")
+	float RunoutProbeCm = 12000.0f;
 
 	/** Depth of the debris pile, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide")
@@ -58,9 +77,21 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Aero|Disaster|Landslide")
 	FVector GetDebrisFrontLocation() const;
 
+	/**
+	 * Run-out the slope allows, cm: the drop from the crest to the terrain low point, over tan(TravelAngleDeg).
+	 *
+	 * Cached because it depends only on terrain and the crest, neither of which the simulation moves, and
+	 * because GetFootprintCentre is called from every ground-truth query.
+	 */
+	float ComputeRunoutDistanceCm() const;
+
 	virtual FVector GetFootprintCentre() const override;
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
 
 protected:
 	virtual void ApplyDisasterState() override;
+
+private:
+	/** -1 until the first probe. */
+	mutable float CachedRunoutCm = -1.0f;
 };

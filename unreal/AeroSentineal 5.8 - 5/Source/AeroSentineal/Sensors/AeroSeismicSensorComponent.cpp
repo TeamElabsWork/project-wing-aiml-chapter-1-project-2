@@ -32,7 +32,7 @@ void UAeroSeismicSensorComponent::CaptureSample(double SimulationSeconds)
 		}
 	}
 
-	const bool bDropped = AeroRecord::DeterministicFraction(SampleCount, SimulationSeconds, SaltDropout) < DropoutProbability;
+	const bool bDropped = AeroRecord::DeterministicFraction(this, SimulationSeconds, SaltDropout) < DropoutProbability;
 
 	TSharedRef<FJsonObject> Seismic = MakeShared<FJsonObject>();
 	Seismic->SetBoolField(TEXT("dropout"), bDropped);
@@ -45,7 +45,7 @@ void UAeroSeismicSensorComponent::CaptureSample(double SimulationSeconds)
 	{
 		const float MeasuredIntensity = FMath::Clamp(
 			GroundTruthIntensity + SensorBiasIntensity
-			+ AeroRecord::GaussianSample(SampleCount, SimulationSeconds, SaltNoise) * SensorNoiseSigmaIntensity,
+			+ AeroRecord::GaussianSample(this, SimulationSeconds, SaltNoise) * SensorNoiseSigmaIntensity,
 			0.0f, 1.0f);
 		Seismic->SetNumberField(TEXT("seismic_intensity_measured"), MeasuredIntensity);
 

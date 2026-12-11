@@ -80,6 +80,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AeroSentinel|Time")
 	FString GetSimulationUtcIso8601() const;
 
+	/**
+	 * UTC instant for an arbitrary simulation instant.
+	 *
+	 * When one clock step crosses several capture intervals a sensor takes several samples in that one
+	 * step, all of which would otherwise be stamped with the step's end. Each sample carries the instant
+	 * of its own interval instead, which is what keeps a file name and its record honest.
+	 */
+	FDateTime GetUtcAtSimSeconds(double InSimulationSeconds) const;
+
+	/** ISO-8601 form of GetUtcAtSimSeconds, the format written into a record's utc_iso. */
+	FString GetIso8601AtSimSeconds(double InSimulationSeconds) const;
+
 	/** Broadcast after every time advance (tick or manual step). */
 	UPROPERTY(BlueprintAssignable, Category = "AeroSentinel|Time")
 	FAeroSimTimeAdvanced OnTimeAdvanced;

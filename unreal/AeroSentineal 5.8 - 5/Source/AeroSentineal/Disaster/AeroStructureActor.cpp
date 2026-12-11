@@ -33,21 +33,21 @@ AAeroStructureActor::AAeroStructureActor()
 	}
 }
 
-EAeroDamageState AAeroStructureActor::DamageStateForSeverity(float InSeverityFraction)
+EAeroDamageState AAeroStructureActor::DamageStateForSeverity(float InSeverity)
 {
-	if (InSeverityFraction < 0.15f)
+	if (InSeverity < 0.15f)
 	{
 		return EAeroDamageState::Normal;
 	}
-	if (InSeverityFraction < 0.40f)
+	if (InSeverity < 0.40f)
 	{
 		return EAeroDamageState::Minor;
 	}
-	if (InSeverityFraction < 0.65f)
+	if (InSeverity < 0.65f)
 	{
 		return EAeroDamageState::Moderate;
 	}
-	if (InSeverityFraction < 0.88f)
+	if (InSeverity < 0.88f)
 	{
 		return EAeroDamageState::Severe;
 	}
@@ -56,7 +56,7 @@ EAeroDamageState AAeroStructureActor::DamageStateForSeverity(float InSeverityFra
 
 void AAeroStructureActor::ApplyDisasterState()
 {
-	DamageState = DamageStateForSeverity(SeverityFraction);
+	DamageState = DamageStateForSeverity(Severity);
 
 	if (!StructureMesh)
 	{
@@ -73,8 +73,8 @@ void AAeroStructureActor::ApplyDisasterState()
 		FMath::Max(StructureExtentCm.Y, 50.0f) / 100.0f,
 		FMath::Max(StructureExtentCm.Z, 50.0f) / 100.0f));
 
-	const float Tilt = MaxTiltDegrees * SeverityFraction;
-	const float Settlement = MaxSettlementCm * SeverityFraction;
+	const float Tilt = MaxTiltDegrees * Severity;
+	const float Settlement = MaxSettlementCm * Severity;
 
 	StructureMesh->SetWorldLocation(Origin + FVector(0.0f, 0.0f, StructureExtentCm.Z * 0.5f - Settlement));
 	StructureMesh->SetWorldRotation(FRotator(0.0f, 0.0f, Tilt));
@@ -91,13 +91,13 @@ FAeroEnvironmentalDelta AAeroStructureActor::GetEnvironmentalDeltaAt(const FVect
 	}
 
 	// Collapse dust only appears once the structure is actually breaking up.
-	if (SeverityFraction <= 0.15f)
+	if (Severity <= 0.15f)
 	{
 		return Delta;
 	}
 
-	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * SeverityFraction * Falloff;
-	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * SeverityFraction * Falloff;
+	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * Severity * Falloff;
+	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * Severity * Falloff;
 
 	return Delta;
 }

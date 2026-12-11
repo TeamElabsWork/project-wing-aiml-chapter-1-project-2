@@ -187,6 +187,17 @@ def test_training_rejects_selected_hazards_without_positive_examples(tmp_path):
         )
 
 
+def test_training_rejects_nonpositive_torch_threads(tmp_path):
+    from aerosentinel.intelligence.train_risk import train_from_unreal
+
+    with pytest.raises(ValueError, match="torch_threads must be positive"):
+        train_from_unreal(
+            data=tmp_path,
+            output=tmp_path / "risk.pt",
+            torch_threads=0,
+        )
+
+
 def test_training_writes_loadable_checkpoint_when_torch_is_available(tmp_path):
     pytest.importorskip("torch")
     from aerosentinel.intelligence.risk_lstm import load_predictor
@@ -225,6 +236,7 @@ def test_training_writes_loadable_checkpoint_when_torch_is_available(tmp_path):
     probabilities = predictor.predict_proba(sample_window)
     assert checkpoint.is_file()
     assert Path(result["metrics"]).is_file()
+    assert result["metadata"]["torch_threads"] == 1
     assert set(probabilities) == {"flood"}
     assert 0.0 <= probabilities["flood"] <= 1.0
 

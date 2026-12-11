@@ -7,6 +7,7 @@
 #include "NiagaraComponent.h"
 #include "NiagaraSystem.h"
 #include "UObject/ConstructorHelpers.h"
+#include "World/AeroHighlandLandscape.h"
 
 AAeroLandslideActor::AAeroLandslideActor()
 {
@@ -46,13 +47,71 @@ AAeroLandslideActor::AAeroLandslideActor()
 	}
 }
 
+float AAeroLandslideActor::ComputeRunoutDistanceCm() const
+{
+	if (CachedRunoutCm >= 0.0f)
+	{
+		return CachedRunoutCm;
+	}
+
+	UWorld* World = GetWorld();
+	const FVector Direction = SlideDirection.GetSafeNormal();
+	if (!World || Origin.IsNearlyZero() || Direction.IsNearlyZero())
+	{
+		// Nothing to probe: no world, or the crest has not been placed yet. The authored distance stands
+		// for this call and the probe is retried next time rather than cached as the real answer.
+		return SlideDistanceCm;
+	}
+
+	// Walk the failure path and find the lowest ground it reaches: the debris stops where the descent
+	// bottoms out, so that low point is the drop the mass actually fell.
+	float LowestGroundZ = Origin.Z;
+	const int32 Steps = 24;
+	for (int32 Step = 1; Step <= Steps; ++Step)
+	{
+		const float DistanceCm = RunoutProbeCm * static_cast<float>(Step) / static_cast<float>(Steps);
+		FHitResult Ground;
+		if (AAeroHighlandLandscape::TraceTerrain(*World, Origin + Direction * DistanceCm, Ground))
+		{
+			LowestGroundZ = FMath::Min(LowestGroundZ, static_cast<float>(Ground.ImpactPoint.Z));
+		}
+	}
+
+	const float FallHeightCm = Origin.Z - LowestGroundZ;
+	if (FallHeightCm <= 50.0f)
+	{
+		// Flat ground offers no drop to compute a run-out from, so the authored distance stands. That is the
+		// floor of the model rather than a physical prediction; terrain is what moves it off the floor.
+		CachedRunoutCm = SlideDistanceCm;
+		return CachedRunoutCm;
+	}
+
+	const float TanReach = FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(TravelAngleDeg, 5.0f, 60.0f)));
+	CachedRunoutCm = FMath::Clamp(FallHeightCm / FMath::Max(TanReach, KINDA_SMALL_NUMBER), 0.0f, SlideDistanceCm);
+
+	return CachedRunoutCm;
+}
+
 FVector AAeroLandslideActor::GetDebrisFrontLocation() const
 {
 	const FVector Direction = SlideDirection.GetSafeNormal();
 	// The plume and footprint shrink during recession. Deposited debris stays at the toe.
 	const float TravelFraction = Phase == EAeroDisasterPhase::Receding || Phase == EAeroDisasterPhase::Terminated
-		? 1.0f : SeverityFraction;
-	return Origin + Direction * (SlideDistanceCm * TravelFraction);
+		? FMath::Clamp(PeakSeverity, 0.0f, 1.0f) : Severity;
+
+	FVector Front = Origin + Direction * (ComputeRunoutDistanceCm() * TravelFraction);
+
+	// A run-out follows the ground it runs over. Debris that keeps the height of the crest it started
+	// on hangs in mid-air over the valley floor: visible in an RGB frame, and worse, it puts the truth
+	// footprint where no material actually is.
+	UWorld* World = GetWorld();
+	FHitResult Ground;
+	if (World && AAeroHighlandLandscape::TraceTerrain(*World, Front, Ground))
+	{
+		Front.Z = Ground.ImpactPoint.Z;
+	}
+
+	return Front;
 }
 
 FVector AAeroLandslideActor::GetFootprintCentre() const
@@ -68,7 +127,7 @@ void AAeroLandslideActor::ApplyDisasterState()
 		return;
 	}
 
-	const bool bVisible = SeverityFraction > KINDA_SMALL_NUMBER;
+	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 	DebrisMass->SetVisibility(bVisible);
 
 	if (!bVisible)
@@ -107,10 +166,10 @@ void AAeroLandslideActor::ApplyDisasterState()
 			DebrisFX->Activate(true);
 		}
 
-		if (!FMath::IsNearlyEqual(SeverityFraction, DebrisFXSeverity, 0.01f))
+		if (!FMath::IsNearlyEqual(Severity, DebrisFXSeverity, 0.01f))
 		{
-			DebrisFXSeverity = SeverityFraction;
-			DebrisFX->SetFloatParameter(TEXT("Severity"), SeverityFraction);
+			DebrisFXSeverity = Severity;
+			DebrisFX->SetFloatParameter(TEXT("Severity"), Severity);
 		}
 	}
 }
@@ -126,8 +185,8 @@ FAeroEnvironmentalDelta AAeroLandslideActor::GetEnvironmentalDeltaAt(const FVect
 	}
 
 	// Moving rock and soil raises dust; there is no thermal or combustion signature.
-	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * SeverityFraction * Falloff;
-	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * SeverityFraction * Falloff;
+	Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * Severity * Falloff;
+	Delta.VisibilityLossFraction = PeakVisibilityLossFraction * Severity * Falloff;
 
 	return Delta;
 }

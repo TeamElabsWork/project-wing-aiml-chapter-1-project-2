@@ -57,7 +57,7 @@ AAeroFireActor::AAeroFireActor()
 
 void AAeroFireActor::ApplyDisasterState()
 {
-	const bool bVisible = SeverityFraction > KINDA_SMALL_NUMBER;
+	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
 
 	if (FireCore)
 	{
@@ -95,7 +95,7 @@ void AAeroFireActor::ApplyDisasterState()
 	if (SmokeColumn)
 	{
 		const float ColumnRadiusCm = FMath::Max(150.0f, FootprintRadiusCm * 0.25f);
-		const float ColumnHeightCm = 400.0f + 2600.0f * SeverityFraction;
+		const float ColumnHeightCm = 400.0f + 2600.0f * Severity;
 
 		// The engine cylinder is 100 cm across and 100 cm tall.
 		SmokeColumn->SetWorldScale3D(FVector(
@@ -109,9 +109,22 @@ void AAeroFireActor::ApplyDisasterState()
 	{
 		// Flicker is a function of simulation time, so a replayed episode is bit-identical.
 		const float Flicker = 0.85f + 0.15f * FMath::Sin(static_cast<float>(ElapsedSimSeconds) * 11.0f);
-		FireLight->SetIntensity(PeakLightIntensityLumens * SeverityFraction * Flicker);
+		FireLight->SetIntensity(PeakLightIntensityLumens * Severity * Flicker);
 		FireLight->SetAttenuationRadius(FMath::Max(FootprintRadiusCm * 2.0f, 200.0f));
 	}
+}
+
+float AAeroFireActor::ComputeAffectedRadiusCm(float InSeverity) const
+{
+	// A fire front advances into unburnt fuel at a rate of spread the wind sets, so the extent is the
+	// distance that front has covered rather than a fraction of a maximum radius. Wind scales the rate
+	// linearly, which is the shape of the field models (Rothermel and its simplifications) over the
+	// moderate wind band this simulation stays in.
+	const float WindFactor = 1.0f + WindSpreadFactorPerMps * EnvironmentWindMps;
+	const float FrontSpeedCmPerSec = PeakHeadSpreadCmPerSec * FMath::Clamp(InSeverity, 0.0f, 1.0f) * WindFactor;
+
+	const float ReachCm = InitialRadiusCm + FrontSpeedCmPerSec * static_cast<float>(GetFrontAdvanceSeconds());
+	return FMath::Clamp(ReachCm, InitialRadiusCm, MaxRadiusCm);
 }
 
 FAeroGroundTruth AAeroFireActor::GetGroundTruthAtLocation(const FVector& WorldLocation) const
@@ -120,7 +133,7 @@ FAeroGroundTruth AAeroFireActor::GetGroundTruthAtLocation(const FVector& WorldLo
 
 	if (Truth.DisasterType == EAeroDisasterType::ForestFire)
 	{
-		Truth.FireIntensity = SeverityFraction;
+		Truth.FireIntensity = Severity;
 	}
 
 	return Truth;
@@ -139,8 +152,8 @@ FAeroEnvironmentalDelta AAeroFireActor::GetEnvironmentalDeltaAt(const FVector& W
 	const float HeatFalloff = RadialFalloff(WorldLocation);
 	if (HeatFalloff > 0.0f)
 	{
-		Delta.TemperatureDeltaC = PeakTemperatureDeltaC * SeverityFraction * HeatFalloff;
-		Delta.Co2DeltaPpm = PeakCo2DeltaPpm * SeverityFraction * HeatFalloff;
+		Delta.TemperatureDeltaC = PeakTemperatureDeltaC * Severity * HeatFalloff;
+		Delta.Co2DeltaPpm = PeakCo2DeltaPpm * Severity * HeatFalloff;
 	}
 
 	// Smoke drifts well downwind of the flames, so it gets its own, wider footprint.
@@ -150,9 +163,22 @@ FAeroEnvironmentalDelta AAeroFireActor::GetEnvironmentalDeltaAt(const FVector& W
 	if (DistanceCm <= SmokeRadiusCm)
 	{
 		const float SmokeFalloff = FMath::Clamp(1.0f - DistanceCm / SmokeRadiusCm, 0.0f, 1.0f);
-		Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * SeverityFraction * SmokeFalloff;
-		Delta.VisibilityLossFraction = PeakVisibilityLossFraction * SeverityFraction * SmokeFalloff;
+		Delta.Pm25DeltaUgPerM3 = PeakPm25DeltaUgPerM3 * Severity * SmokeFalloff;
+		Delta.VisibilityLossFraction = PeakVisibilityLossFraction * Severity * SmokeFalloff;
 	}
 
 	return Delta;
+}
+
+float AAeroFireActor::GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation) const
+{
+	const float Falloff = RadialFalloff(WorldLocation);
+	if (Falloff <= 0.0f)
+	{
+		return 0.0f;
+	}
+
+	// The burning front is hot across most of its footprint and only cools at the rim, so the falloff
+	// is flattened rather than linear: a linear ramp makes a fire read as a single hot pixel.
+	return PeakSurfaceTemperatureDeltaC * Severity * FMath::Pow(Falloff, 0.6f);
 }

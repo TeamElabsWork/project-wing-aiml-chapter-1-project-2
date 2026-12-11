@@ -1,11 +1,40 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from scripts.ingest_unreal_records import ingest_once, observation_from_record
+
+
+def test_cli_region_id_uses_environment_default_and_explicit_override(monkeypatch, tmp_path):
+    from scripts import ingest_unreal_records as bridge
+
+    monkeypatch.delenv("UNREAL_DATASET_ROOT", raising=False)
+    selected_regions = []
+    monkeypatch.setattr(
+        bridge,
+        "ingest_once",
+        lambda *_args, **kwargs: (selected_regions.append(kwargs["region_id"]) or (0, 0)),
+    )
+    monkeypatch.setattr(sys, "argv", ["ingest_unreal_records.py", "--data", str(tmp_path)])
+    monkeypatch.delenv("UNREAL_REGION_ID", raising=False)
+    bridge.main()
+    assert selected_regions[-1] == "darjeeling-live"
+
+    monkeypatch.setenv("UNREAL_REGION_ID", "configured-region")
+    bridge.main()
+    assert selected_regions[-1] == "configured-region"
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["ingest_unreal_records.py", "--data", str(tmp_path), "--region-id", "cli-region"],
+    )
+    bridge.main()
+    assert selected_regions[-1] == "cli-region"
 
 
 def _record(*, sensor: str = "WaterLevel", run_id: str = "run-1") -> dict:

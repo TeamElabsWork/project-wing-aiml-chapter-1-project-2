@@ -41,3 +41,7 @@ a new instance ID on startup. The bridge checks that ID, owner, session and incr
 number, and echoes the command ID and native pose in its receipt. Terminal receipts include
 per-sensor capture counts for reconciliation with the journal. Historical runs use their stored
 events and media when the bridge is offline.
+
+Unreal sensor records and run manifests carry `scenario_engine_version`. Version `"2"` uses realised
+severity for hazard physics and labels; keep datasets from different scenario-engine versions
+separate when training or evaluating models.

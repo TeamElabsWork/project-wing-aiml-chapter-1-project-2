@@ -8,7 +8,7 @@
 #include "DroneActor.generated.h"
 
 UCLASS()
-class AEROSENINEAL_API ADroneActor : public AActor
+class AEROSENTINEAL_API ADroneActor : public AActor
 {
     GENERATED_BODY()
 

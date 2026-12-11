@@ -45,14 +45,14 @@ markers and routes render independently of tile availability.
 2. In another PowerShell tab run `& .\scripts\start_valley.ps1`. This opens a standalone L_AeroValley game with the local mission bridge and the Flight graphics profile. You can also use `-InEditor` to open the map with the same settings, then press **Play**. Use one world per bridge directory. The launcher accepts `-Offscreen` for a camera-enabled background run and `-Profile Project` for your usual Unreal rendering settings.
 3. In Scenario Studio, use the L_AeroValley starter, or centre a draft around the connected dock and then save it. In Missions, select the saved revision and **Unreal**. Check the reported dock, limits and route preview. Native waypoint altitude is metres above the dock. Use the fixed strategy for Unreal.
 4. Start the mission. The API records the pending command, dispatches it and records the matching Unreal receipt. Request an investigation, resume patrol or return to the dock from Missions. Stop commands return the drone to the dock and mark the run cancelled on release. If the world disconnects, consult the last acknowledgement, heartbeat and telemetry age.
-5. Use **Open recorded flight** in Missions, or select the run in Replay. Scrub to inspect native pose, measured readings, health, command transitions and published RGB/false-colour frames. **Link to this moment** bookmarks the selected time. Replay reads SQLite and the media store and also works with Unreal closed. Keep both the journal database and its media directory when moving recordings to another installation. Live launcher sessions save raw Unreal captures under `unreal/AeroSentineal/Saved/DarjeelingLab`. The Unreal heartbeat tells the mission API where to read each run's files.
+5. Use **Open recorded flight** in Missions, or select the run in Replay. Scrub to inspect native pose, measured readings, health, command transitions and published RGB/false-colour frames. **Link to this moment** bookmarks the selected time. Replay reads SQLite and the media store and also works with Unreal closed. Keep both the journal database and its media directory when moving recordings to another installation. Live launcher sessions save raw Unreal captures under `unreal/AeroSentineal 5.8 - 5/Saved/DarjeelingLab`. The Unreal heartbeat tells the mission API where to read each run's files.
 
 To exercise the same API against a running world and verify both image streams, run
 `.\.venv\Scripts\python.exe .\scripts\verify_unreal_mission.py --require-frames`.
 The check saves a new scenario, executes a short flight and records its own run.
 To check the connection before flying, open [mission capabilities](http://127.0.0.1:5173/api/experiments/capabilities)
 and look for `unreal.state` set to `ready`. If you want autonomous Play in Editor readings in
-**Overview**, run the [sensor watcher](../README.md#4-connect-the-api-sensor-watcher-and-dashboard)
+**Overview**, run the [sensor watcher](../README.md#forward-unreal-sensor-records)
 against the same `DarjeelingLab` directory. Dashboard-controlled missions populate **Missions**
 and **Replay** through their native recorder.
 To run a second independent world and API, set `AEROSENTINEL_UNREAL_BRIDGE_DIR` to the same
@@ -231,7 +231,7 @@ regional ingestion CLI remains available separately for historical data.
 
 ## Unreal Editor and configuration
 
-Work in the tracked `unreal/AeroSentineal` project. Keep its module spelling. Use the
+Work in the tracked `unreal/AeroSentineal 5.8 - 5` project. Keep its module spelling. Use the
 [Windows Unreal walkthrough](../README.md#play-the-darjeeling-highlands-on-windows) for the
 engine, modules and map. For a local scenario configuration check, use the following setup.
 

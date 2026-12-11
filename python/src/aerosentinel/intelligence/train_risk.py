@@ -91,10 +91,13 @@ def train_from_unreal(
     learning_rate: float = 1e-3,
     seed: int = 42,
     device: str = "auto",
+    torch_threads: int = 1,
 ) -> dict[str, Any]:
     """Build windows, train the LSTM, evaluate it, and save a loadable checkpoint."""
     if epochs < 1 or batch_size < 1 or hidden_size < 1 or layers < 1 or learning_rate <= 0:
         raise ValueError("epochs, batch_size, hidden_size, layers, and learning_rate must be positive")
+    if torch_threads < 1:
+        raise ValueError("torch_threads must be positive")
     if not hazards or len(set(hazards)) != len(hazards) or any(hazard not in HAZARD_NAMES for hazard in hazards):
         raise ValueError(f"hazards must be a non-empty unique subset of {HAZARD_NAMES}")
 
@@ -137,6 +140,8 @@ def train_from_unreal(
         target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         target_device = torch.device(device)
+    if target_device.type == "cpu":
+        torch.set_num_threads(torch_threads)
 
     train_features = windows.features[train_indices]
     validation_features = windows.features[validation_indices]
@@ -231,6 +236,7 @@ def train_from_unreal(
         "best_epoch": best_epoch,
         "validation_loss": best_loss,
         "device": str(target_device),
+        "torch_threads": torch.get_num_threads() if target_device.type == "cpu" else None,
         "sensor_files_read": dataset.sensor_files_read,
         "timeline_files_read": dataset.timeline_files_read,
         "records_outside_zones": dataset.records_outside_zones,
@@ -285,6 +291,7 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="auto", help="auto, cpu, or a PyTorch device such as cuda")
+    parser.add_argument("--torch-threads", type=int, default=1, help="CPU intra-op threads for stable LSTM training")
     args = parser.parse_args()
     try:
         result = train_from_unreal(
@@ -303,6 +310,7 @@ def main() -> None:
             learning_rate=args.learning_rate,
             seed=args.seed,
             device=args.device,
+            torch_threads=args.torch_threads,
         )
     except (ValueError, RuntimeError) as exc:
         parser.error(str(exc))
