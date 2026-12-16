@@ -1,0 +1,14 @@
+{
+  "source": "team Python modules with mock drone and synthetic flood",
+  "verification_rule": "four water-level observations received",
+  "c4": {
+    "waypoints": 48,
+    "estimated_duration_s": 417.69,
+    "estimated_battery_pct": 16.71
+  },
+  "c5": {
+    "verified_by_demo_rule": true,
+    "evidence_observations": 8,
+    "final_controller_state": "patrol"
+  }
+}
