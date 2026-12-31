@@ -15,7 +15,8 @@ FString UAeroSimSettings::GetAbsoluteDatasetRoot() const
 	// FPaths::ProjectDir() is itself relative to the engine binaries directory in an editor
 	// process, so ConvertRelativePathToFull alone leaves "../../.." in the result. Ask the file
 	// manager for a real rooted path instead - the dataset writer needs one.
-	const FString Combined = FPaths::Combine(FPaths::ProjectDir(), DatasetRootDirectory);
+	const FString Combined = FPaths::IsRelative(DatasetRootDirectory)
+		? FPaths::Combine(FPaths::ProjectDir(), DatasetRootDirectory) : DatasetRootDirectory;
 	return IFileManager::Get().ConvertToAbsolutePathForExternalAppForRead(*Combined);
 }
 

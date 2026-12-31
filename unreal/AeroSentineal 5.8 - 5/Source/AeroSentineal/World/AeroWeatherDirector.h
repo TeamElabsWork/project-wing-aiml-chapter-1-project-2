@@ -12,7 +12,11 @@ class ADirectionalLight;
 class ASkyLight;
 class AExponentialHeightFog;
 class UNiagaraComponent;
+class UProceduralMeshComponent;
 class UDecalComponent;
+class UAudioComponent;
+class UMaterialParameterCollection;
+class FAeroStormAudio;
 class UMaterialInstanceDynamic;
 
 /** One named weather preset and the atmosphere it produces. */
@@ -76,10 +80,6 @@ public:
 	// Cloud coverage and precipitation are ground truth that sensors read; these
 	// systems are what make that ground truth visible on screen.
 
-	/** Rain streaks. Drives the system's float parameter "Intensity" from precipitation. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Aero|Weather|VFX")
-	FSoftObjectPath RainSystemPath = FSoftObjectPath(TEXT("/Game/AeroSentinel/VFX/NS_AeroRain.NS_AeroRain"));
-
 	/** Low drifting ground mist. Drives "Intensity" from fog density. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Aero|Weather|VFX")
 	FSoftObjectPath FogMistSystemPath = FSoftObjectPath(TEXT("/Game/AeroSentinel/VFX/NS_AeroFogMist.NS_AeroFogMist"));
@@ -87,10 +87,6 @@ public:
 	/** Overhead cloud ceiling. Drives "Coverage" from cloud coverage. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Aero|Weather|VFX")
 	FSoftObjectPath CloudDeckSystemPath = FSoftObjectPath(TEXT("/Game/AeroSentinel/VFX/NS_AeroCloudDeck.NS_AeroCloudDeck"));
-
-	/** Snowfall. Drives "Intensity" from precipitation, but only while the air is at or below freezing. */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Aero|Weather|VFX")
-	FSoftObjectPath SnowSystemPath = FSoftObjectPath(TEXT("/Game/AeroSentinel/VFX/NS_AeroSnow.NS_AeroSnow"));
 
 	/** The visible lightning bolt. Bursts once per strike; the lights carry the flash itself. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Aero|Weather|VFX")
@@ -140,6 +136,19 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "Aero|Weather")
 	void SetManualWeatherActive(bool bActive);
+
+	/** Take the weather, the time of day and lightning from the running world plan. A preset or a manual setting ends it. */
+	void FollowLivingWorld();
+	/** Back to the level's own weather and time of day. */
+	void StopFollowingLivingWorld();
+	bool IsFollowingLivingWorld() const { return bFollowLivingWorld && !bManualWeatherActive; }
+
+	/** Where the wind blows to, radians from world X towards Y. */
+	double GetWindHeading() const { return WindHeading; }
+	/** Light falling on open ground, on the scale of the sun and sky intensities. */
+	float GetGroundLight() const;
+	/** Horizontal wind, cm/s. */
+	FVector GetWindVelocity() const;
 
 	UFUNCTION(BlueprintPure, Category = "Aero|Weather")
 	bool IsManualWeatherActive() const { return bManualWeatherActive; }
@@ -201,22 +210,34 @@ private:
 	void UpdateLightning(float DeltaSeconds);
 
 	/** Burst the visible bolt near the viewer, on the same frame the lights flash. */
-	void SpawnLightningBolt();
+	void SpawnLightningBolt(const FVector* Ground = nullptr);
+
+	/** Weather, sun and ground from the world plan at the current instant. */
+	void AdvanceLivingWorld();
+	/** Place the sun for an hour of the day. */
+	void SetSunHour(double Hour);
+	/** Tell the ground and plant materials how wet and how snowy they are. */
+	void PushSurface(float Wetness, float Snow);
 
 	/** Where the weather effects should sit: the viewer, falling back to the director itself. */
 	FVector ResolveFXAnchor() const;
 
+	/** Raindrops or snowflakes. The material keeps them in a box around whichever camera is looking. */
 	UPROPERTY(Transient)
-	TObjectPtr<UNiagaraComponent> RainFX;
+	TObjectPtr<UProceduralMeshComponent> Falling;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialInstanceDynamic> FallingMaterial;
+
+	/** How far everything has fallen so far, kept within one box. */
+	FVector FallenCm = FVector::ZeroVector;
+	void UpdateFalling(float DeltaSeconds, const FVector& Anchor, float Rain, float Snow);
 
 	UPROPERTY(Transient)
 	TObjectPtr<UNiagaraComponent> FogMistFX;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UNiagaraComponent> CloudDeckFX;
-
-	UPROPERTY(Transient)
-	TObjectPtr<UNiagaraComponent> SnowFX;
 
 	UPROPERTY()
 	TObjectPtr<UDecalComponent> RainImpacts;
@@ -228,10 +249,8 @@ private:
 	float ImpactAmount = -1.0f;
 
 	/** Last values pushed to the systems, so an unchanged frame does not re-set them. */
-	float RainFXIntensity = -1.0f;
 	float MistFXIntensity = -1.0f;
 	float CloudFXCoverage = -1.0f;
-	float SnowFXIntensity = -1.0f;
 
 	/** 1.0 at the instant of a strike, decaying to 0. Added to the sun and sky intensities. */
 	float LightningFlash = 0.0f;
@@ -239,12 +258,29 @@ private:
 	/** Sim time of the next scheduled strike. */
 	double NextLightningSeconds = 0.0;
 
+	UPROPERTY(Transient)
+	TObjectPtr<UMaterialParameterCollection> SurfaceParameters;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UAudioComponent> AmbienceComponent;
+	TSharedPtr<FAeroStormAudio, ESPMode::ThreadSafe> Ambience;
+
+	bool bFollowLivingWorld = false;
+	double WindHeading = 0.0;
+	/** Strikes of the plan already shown, and how much of full daylight there is. */
+	int32 StrikesShown = 0;
+	FVector LastFXAnchor = FVector::ZeroVector;
+	FRotator AuthoredSun = FRotator::ZeroRotator;
+	double StrikePlanStart = -1.0;
+	float Daylight = 1.0f;
+	float PushedWetness = -1.0f;
+	float PushedSnow = -1.0f;
+
 	/** True while the individual setters own the atmosphere and preset blending is suspended. */
 	bool bManualWeatherActive = false;
 
 	void BuildDefaultPresets();
 	bool FindPreset(EAeroWeatherPreset Preset, FAeroWeatherState& OutState) const;
-	static FAeroWeatherState BlendStates(const FAeroWeatherState& A, const FAeroWeatherState& B, float Alpha);
 	void AdvanceAutoCycle();
 
 	FAeroWeatherState CurrentState;

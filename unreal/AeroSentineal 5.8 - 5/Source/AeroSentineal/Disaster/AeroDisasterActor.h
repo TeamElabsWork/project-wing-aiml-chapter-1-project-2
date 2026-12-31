@@ -147,8 +147,26 @@ public:
 	virtual void ResetForEpisode();
 
 protected:
-	/** Move the geometry and lights to match Phase/Severity. Runs every tick while the actor exists. */
+	/** Bring the world and the picture in line with Phase/Severity. Runs every slice of simulated time. */
 	virtual void ApplyDisasterState();
+
+	/** Draw the hazard as it is now. Called only while it is in progress and there is a renderer. */
+	virtual void DrawHazard() {}
+
+	/** Change the level itself, such as trees that fall; undone once bActive turns false. Runs without a renderer too. */
+	virtual void ChangeWorld(bool bActive) {}
+
+	/** Severity up to its peak and held from then on: what was broken stays broken while the event dies down. */
+	float GetReachedSeverity() const;
+
+	/** Seconds after the trigger at which severity first reaches a fraction of its peak. */
+	double GetSecondsToSeverity(float Fraction) const;
+
+	/** 1 until the last moments, then falling to 0, so that traces sink away instead of blinking out. */
+	float GetTraceStrength() const;
+
+	/** Horizontal wind, cm/s. */
+	FVector GetWindVelocity() const;
 
 	/**
 	 * Footprint radius for a realised severity, cm.

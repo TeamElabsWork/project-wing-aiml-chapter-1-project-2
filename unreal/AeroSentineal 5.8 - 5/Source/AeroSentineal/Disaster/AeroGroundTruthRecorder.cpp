@@ -1,6 +1,7 @@
 // Copyright AeroSentinel. All Rights Reserved.
 
 #include "Disaster/AeroGroundTruthRecorder.h"
+#include "Sensors/AeroRecordWriter.h"
 
 #include "Dom/JsonObject.h"
 #include "Engine/World.h"
@@ -109,7 +110,7 @@ void AAeroGroundTruthRecorder::WriteTimelineSample()
 void AAeroGroundTruthRecorder::WriteTimelineSampleAt(double SampleSimSeconds)
 {
 	const UWorld* World = GetWorld();
-	if (!World)
+	if (!World || !AeroRecord::IsRecording())
 	{
 		return;
 	}

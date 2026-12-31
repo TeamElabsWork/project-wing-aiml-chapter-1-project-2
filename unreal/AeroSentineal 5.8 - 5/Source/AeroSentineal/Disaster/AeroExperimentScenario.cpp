@@ -1,6 +1,7 @@
 // Copyright AeroSentinel. All Rights Reserved.
 
 #include "Disaster/AeroDisasterSubsystem.h"
+#include "World/AeroLivingWorldSubsystem.h"
 #include "World/AeroHighlandLandscape.h"
 
 #include "Core/AeroGeoSubsystem.h"
@@ -42,6 +43,7 @@ float UAeroDisasterSubsystem::GetFloodDepthAtLocation(const FVector& Location) c
 
 bool UAeroDisasterSubsystem::ApplyExperimentScenario(const FJsonObject& Scenario, const FString& RunId, FString& Error)
 {
+	if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>()) Living->Stop();
 	UWorld* World = GetWorld();
 	const auto* Clock = World ? World->GetSubsystem<UAeroSimClockSubsystem>() : nullptr;
 	const auto* Geo = World ? World->GetSubsystem<UAeroGeoSubsystem>() : nullptr;

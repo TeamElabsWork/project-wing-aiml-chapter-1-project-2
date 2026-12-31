@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import socket
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,10 @@ class UnrealAgentObservation:
     owns_drone: bool = False
     crashed: bool = False
     capture_counts: dict[str, int] = field(default_factory=dict)
+    world: dict[str, Any] = field(default_factory=dict)
+    """In a living world: ``sensors``, ``weather``, ``world_seconds``, ``hour`` and the true ``hazards``."""
+    plans: dict[str, Any] = field(default_factory=dict)
+    """The terrain ``survey`` and world ``plans``, when the reset asked for them."""
 
     @property
     def done(self) -> bool:
@@ -55,6 +60,10 @@ class UnrealAgentBridge:
 
     Commands use Unreal's local body frame and centimeters per second. The Unreal pawn
     independently clamps commands and expires control when its lease is not renewed.
+
+    Messages travel as files in ``bridge_directory``. With ``port``, they use the faster loopback
+    socket of a simulation started with ``-AeroBridgePort`` instead. With ``free_flight``, reaching
+    the goal or the time limit does not end the episode; only a crash or an empty battery does.
     """
 
     def __init__(
@@ -65,6 +74,8 @@ class UnrealAgentBridge:
         poll_interval_seconds: float = 0.005,
         max_speed_cm_s: float = 3000.0,
         max_yaw_rate_deg_s: float = 120.0,
+        port: int | None = None,
+        free_flight: bool = False,
     ) -> None:
         limits = (timeout_seconds, poll_interval_seconds, max_speed_cm_s, max_yaw_rate_deg_s)
         if any(not math.isfinite(value) or value <= 0 for value in limits):
@@ -82,6 +93,17 @@ class UnrealAgentBridge:
         self._done = True
         self.instance: str | None = None
         self.managed_run_id: str | None = None
+        self.port = port
+        self.free_flight = free_flight
+        self._socket: socket.socket | None = None
+        self._received = b""
+
+    def close(self) -> None:
+        """Drop the socket, if any. Unreal then takes the drone back at once."""
+        if self._socket is not None:
+            self._socket.close()
+        self._socket = None
+        self._received = b""
 
     @property
     def done(self) -> bool:
@@ -90,8 +112,14 @@ class UnrealAgentBridge:
     def reset(
         self, *, seed: int | None = None, scenario: ScenarioDefinition | None = None, run_id: str | None = None,
         instance: str | None = None, command_id: str | None = None, initial_battery_pct: float = 100,
-        expires_at: datetime | None = None,
+        expires_at: datetime | None = None, new_run: bool = False, living: bool = False,
+        horizon_seconds: float | None = None, plan_seeds: tuple[int, int] | None = None,
     ) -> UnrealAgentObservation:
+        """Start an episode. ``new_run`` files its records under a run ID of their own.
+
+        ``living`` starts a world whose weather evolves and sets off hazards, over ``horizon_seconds``.
+        ``plan_seeds`` (first seed, count up to 200) also returns what would happen in those worlds.
+        """
         if scenario is not None:
             if seed is not None or run_id is None:
                 raise ValueError("A configured reset requires a run ID and uses the scenario seed")
@@ -110,6 +138,14 @@ class UnrealAgentBridge:
         action: dict[str, Any] = {"session": self.session, "step": 0, "reset": True}
         if seed is not None:
             action["scenario_seed"] = seed
+        if new_run:
+            action["new_run"] = True
+        if living:
+            action["living"] = True
+        if horizon_seconds is not None:
+            action["horizon_seconds"] = horizon_seconds
+        if plan_seeds is not None:
+            action["plan_seeds"] = list(plan_seeds)
         if scenario is not None:
             action.update(scenario=scenario.model_dump(mode="json"), run_id=run_id)
         if instance:
@@ -163,7 +199,8 @@ class UnrealAgentBridge:
         except (OSError, TimeoutError, ValueError):
             self._done = True
             raise
-        self._done = observation.done or release
+        ended = observation.crashed or observation.battery_pct == 0 if self.free_flight else observation.done
+        self._done = ended or release
         return observation
 
     def stop(self) -> UnrealAgentObservation:
@@ -190,7 +227,6 @@ class UnrealAgentBridge:
         return obs
 
     def _exchange(self, action: dict[str, Any], expires_at: datetime | None = None) -> UnrealAgentObservation:
-        self.directory.mkdir(parents=True, exist_ok=True)
         temporary_path = self.action_path.with_name(f"action-{self.owner}.tmp")
         issued = datetime.now(timezone.utc)
         expires = issued + timedelta(seconds=self.timeout_seconds)
@@ -204,6 +240,9 @@ class UnrealAgentBridge:
             action["instance"] = self.instance
             action["issued_utc"] = issued.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         action = {**action, "owner": self.owner, "expires_utc": expires.isoformat(timespec="milliseconds").replace("+00:00", "Z")}
+        if self.port is not None:
+            return self._exchange_by_socket(action, deadline)
+        self.directory.mkdir(parents=True, exist_ok=True)
         last_receipt = self._receipt_version()
         try:
             temporary_path.write_text(
@@ -239,30 +278,67 @@ class UnrealAgentBridge:
             if isinstance(payload, dict):
                 last_receipt = version
 
-            if (
-                isinstance(payload, dict)
-                and payload.get("session") == action["session"]
-                and payload.get("step") == action["step"]
-                and (not self.instance or (
-                    payload.get("instance") == self.instance and payload.get("command_id") == action.get("command_id", "")
-                ))
-            ):
-                if isinstance(payload.get("command_error"), str):
-                    raise UnrealCommandRejected(f"Unreal rejected the command: {payload['command_error']}")
-                result = _parse_observation(payload)
-                if self.instance and (
-                    result.scenario_run_id != self.managed_run_id or result.geographic_position is None
-                    or result.above_home_m is None or result.battery_pct is None or result.captured_at is None
-                    or result.owns_drone == bool(action.get("stop"))
-                ):
-                    raise ValueError("Invalid run, native telemetry or ownership in the Unreal acknowledgement")
-                return result
+            if isinstance(payload, dict) and self._answers(payload, action):
+                return self._accept(payload, action)
             time.sleep(self.poll_interval_seconds)
 
         raise TimeoutError(
             f"Unreal did not acknowledge session {action['session']} step {action['step']} "
             f"within {self.timeout_seconds:g} seconds"
         )
+
+    def _answers(self, payload: dict[str, Any], action: dict[str, Any]) -> bool:
+        return (
+            payload.get("session") == action["session"]
+            and payload.get("step") == action["step"]
+            and (not self.instance or (
+                payload.get("instance") == self.instance and payload.get("command_id") == action.get("command_id", "")
+            ))
+        )
+
+    def _accept(self, payload: dict[str, Any], action: dict[str, Any]) -> UnrealAgentObservation:
+        if isinstance(payload.get("command_error"), str):
+            raise UnrealCommandRejected(f"Unreal rejected the command: {payload['command_error']}")
+        result = _parse_observation(payload)
+        if self.instance and (
+            result.scenario_run_id != self.managed_run_id or result.geographic_position is None
+            or result.above_home_m is None or result.battery_pct is None or result.captured_at is None
+            or result.owns_drone == bool(action.get("stop"))
+        ):
+            raise ValueError("Invalid run, native telemetry or ownership in the Unreal acknowledgement")
+        return result
+
+    def _exchange_by_socket(self, action: dict[str, Any], deadline: float) -> UnrealAgentObservation:
+        try:
+            if self._socket is None:
+                self._socket = socket.create_connection(("127.0.0.1", self.port), timeout=self.timeout_seconds)
+                self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._socket.sendall(json.dumps(action, allow_nan=False, separators=(",", ":")).encode() + b"\n")
+            while True:
+                line, separator, rest = self._received.partition(b"\n")
+                if separator:
+                    self._received = rest
+                    payload = json.loads(line)
+                    if self._answers(payload, action):
+                        return self._accept(payload, action)
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self._socket.settimeout(remaining)
+                received = self._socket.recv(65536)
+                if not received:
+                    raise ConnectionError("The Unreal simulation closed the connection")
+                self._received += received
+        except TimeoutError as exc:
+            self.close()
+            raise TimeoutError(
+                f"Unreal did not answer session {action['session']} step {action['step']} "
+                f"within {self.timeout_seconds:g} seconds"
+            ) from exc
+        except (OSError, json.JSONDecodeError):
+            self.close()
+            raise
 
     def _receipt_version(self) -> tuple[int, int, int] | None:
         try:
@@ -337,6 +413,8 @@ def _parse_observation(payload: dict[str, Any]) -> UnrealAgentObservation:
         owns_drone=payload.get("owns_drone") is True,
         crashed=payload.get("crashed") is True,
         capture_counts=TypeAdapter(dict[str, int]).validate_python(payload.get("capture_counts", {}), strict=True),
+        world={key: payload[key] for key in ("sensors", "world_seconds", "hour", "weather", "hazards") if key in payload},
+        plans={key: payload[key] for key in ("survey", "survey_spacing_cm", "horizon_seconds", "plans") if key in payload},
         unsupported_parameters=tuple(
             item for item in payload.get("unsupported_parameters", []) if isinstance(item, str)
         ) if isinstance(payload.get("unsupported_parameters"), list) else (),

@@ -4,8 +4,9 @@ Runs the local dashboard-controlled L_Gangtok world on Windows.
 .DESCRIPTION
 Flight reduces lighting, shadows and viewport resolution for integrated GPUs.
 Balanced keeps more lighting detail. Project uses your usual video settings.
-Training runs a standalone null-RHI simulation with camera-frame capture disabled.
-All profiles save sensor data in Saved/DarjeelingLab and publish their mission bridge.
+Training runs a standalone null-RHI simulation that saves no sensor data or camera frames.
+The other profiles save sensor data in Saved/DarjeelingLab. All of them publish their mission bridge.
+To train, prefer scripts/train.ps1, which starts its own simulation over a much faster link.
 #>
 [CmdletBinding()]
 param(
@@ -47,7 +48,7 @@ if ($Profile -eq 'Flight') {
     $commands += 'sg.GlobalIlluminationQuality 0','sg.ReflectionQuality 0','sg.ShadowQuality 0',
         'sg.PostProcessQuality 0','sg.EffectsQuality 0','sg.FoliageQuality 0',
         'r.RayTracing.Enable 0','r.VolumetricCloud 0','t.MaxFPS 0','aero.CameraFrames 0'
-    $options += '-NoVSync'
+    $options += '-NoVSync','-AeroNoRecords'
     if (!$Offscreen) { $options += '-nullrhi' }
 }
 if (!$InEditor) { $commands += 't.IdleWhenNotForeground 0' }

@@ -2,6 +2,7 @@
 
 #include "RL/AeroAgentBridgeSubsystem.h"
 
+#include "Core/AeroDatasetManifest.h"
 #include "Core/AeroLog.h"
 #include "Core/AeroGeoSubsystem.h"
 #include "Core/AeroSimSettings.h"
@@ -20,11 +21,22 @@
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/Parse.h"
+#include "Interfaces/IPv4/IPv4Address.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Sensors/AeroGasSensorComponent.h"
+#include "Sensors/AeroRainfallSensorComponent.h"
+#include "Sensors/AeroSeismicSensorComponent.h"
 #include "Sensors/AeroSensorComponent.h"
+#include "Sensors/AeroSoilMoistureSensorComponent.h"
 #include "Sensors/AeroWaterLevelSensorComponent.h"
+#include "Sensors/AeroWeatherSensorComponent.h"
+#include "World/AeroLivingWorldSubsystem.h"
+#include "Sensors/AeroWaterLevelSensorComponent.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
 #include "TimerManager.h"
 #include "World/AeroWeatherDirector.h"
 #if WITH_DEV_AUTOMATION_TESTS
@@ -188,6 +200,13 @@ void UAeroAgentBridgeSubsystem::Deinitialize()
 		World->GetTimerManager().ClearTimer(PollTimer);
 	}
 
+	CloseTrainer();
+	if (TrainerPort)
+	{
+		TrainerPort->Close();
+		ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(TrainerPort);
+		TrainerPort = nullptr;
+	}
 	ReleaseClock();
 
 	Super::Deinitialize();
@@ -234,10 +253,12 @@ void UAeroAgentBridgeSubsystem::SetBridgeEnabled(bool bEnabled)
 
 		UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge enabled: action=%s observation=%s at %.0f Hz"),
 			*GetActionFilePath(), *GetObservationFilePath(), PollHz);
+		OpenTrainerPort();
 	}
 	else
 	{
 		World->GetTimerManager().ClearTimer(PollTimer);
+		CloseTrainer();
 		ReleaseClock();
 
 		// Hand the airframe back to its own mission rather than leaving it frozen under a dead policy.
@@ -288,9 +309,116 @@ AAeroDronePawn* UAeroAgentBridgeSubsystem::ResolveDrone()
 	return Drone;
 }
 
+void UAeroAgentBridgeSubsystem::OpenTrainerPort()
+{
+	int32 Port = 0;
+	if (TrainerPort || !FParse::Value(FCommandLine::Get(), TEXT("AeroBridgePort="), Port)) return;
+
+	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	TrainerPort = Sockets ? Sockets->CreateSocket(NAME_Stream, TEXT("AeroTrainerPort"), false) : nullptr;
+	if (!TrainerPort) return;
+	const TSharedRef<FInternetAddr> Address = Sockets->CreateInternetAddr();
+	Address->SetIp(FIPv4Address(127, 0, 0, 1).Value); // This computer only.
+	Address->SetPort(Port);
+	if (!TrainerPort->SetNonBlocking(true) || !TrainerPort->Bind(*Address) || !TrainerPort->Listen(1))
+	{
+		UE_LOG(LogAeroSentinel, Error, TEXT("Agent bridge could not listen on 127.0.0.1:%d; the files still work."), Port);
+		Sockets->DestroySocket(TrainerPort);
+		TrainerPort = nullptr;
+		return;
+	}
+	UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge is ready for a trainer on 127.0.0.1:%d"), Port);
+	GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::ServeTrainer);
+}
+
+void UAeroAgentBridgeSubsystem::ServeTrainer()
+{
+	if (!TrainerPort) return;
+
+	bool bPending = false;
+	if (!Trainer && TrainerPort->HasPendingConnection(bPending) && bPending)
+	{
+		Trainer = TrainerPort->Accept(TEXT("AeroTrainer"));
+		if (Trainer)
+		{
+			Trainer->SetNonBlocking(true);
+			Trainer->SetNoDelay(true);
+		}
+	}
+
+	// Each action advances the simulation by itself, so without a picture to draw there is no reason to
+	// spend a frame per step. Camera frames do need one: their pixels are read back by later frames.
+	const bool bOneStepPerFrame = FApp::CanEverRender();
+	const double FrameEnd = FPlatformTime::Seconds() + 0.1;
+	while (Trainer)
+	{
+		if (ReceiveTrainerAction())
+		{
+			PollBridge();
+			if (bOneStepPerFrame || FPlatformTime::Seconds() >= FrameEnd) break;
+			continue;
+		}
+		const double Left = FrameEnd - FPlatformTime::Seconds();
+		if (!Trainer || OwnerToken.IsEmpty() || bOneStepPerFrame || Left <= 0. ||
+			!Trainer->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromSeconds(Left))) break;
+	}
+	GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::ServeTrainer);
+}
+
+bool UAeroAgentBridgeSubsystem::ReceiveTrainerAction()
+{
+	uint8 Buffer[4096];
+	int32 Count = 0;
+	do
+	{
+		if (!Trainer->Recv(Buffer, sizeof(Buffer), Count) || TrainerBytes.Num() > 1024 * 1024)
+		{
+			CloseTrainer();
+			return false;
+		}
+		TrainerBytes.Append(Buffer, Count);
+	}
+	while (Count == sizeof(Buffer));
+
+	const int32 End = TrainerBytes.Find(static_cast<uint8>('\n'));
+	if (End == INDEX_NONE) return false;
+	TrainerAction = FString(FUTF8ToTCHAR(reinterpret_cast<const ANSICHAR*>(TrainerBytes.GetData()), End));
+	TrainerBytes.RemoveAt(0, End + 1, EAllowShrinking::No);
+	return true;
+}
+
+void UAeroAgentBridgeSubsystem::SendToTrainer(const FString& Message)
+{
+	const FTCHARToUTF8 Bytes(*(Message + TEXT("\n")));
+	for (int32 Sent = 0; Sent < Bytes.Length();)
+	{
+		int32 Count = 0;
+		if (!Trainer->Send(reinterpret_cast<const uint8*>(Bytes.Get()) + Sent, Bytes.Length() - Sent, Count) ||
+			(Count == 0 && !Trainer->Wait(ESocketWaitConditions::WaitForWrite, FTimespan::FromSeconds(1))))
+		{
+			CloseTrainer();
+			return;
+		}
+		Sent += Count;
+	}
+}
+
+void UAeroAgentBridgeSubsystem::CloseTrainer()
+{
+	if (!Trainer) return;
+	Trainer->Close();
+	ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->DestroySocket(Trainer);
+	Trainer = nullptr;
+	TrainerBytes.Reset();
+	TrainerAction.Reset();
+	ReleaseClock();
+	UE_LOG(LogAeroSentinel, Log, TEXT("Agent bridge: trainer disconnected."));
+}
+
 void UAeroAgentBridgeSubsystem::WatchForAction()
 {
 	bWatchingForAction = false;
+	if (Trainer) return;
 	// Dashboard missions are paced in real time, so only training sessions are hurried along.
 	if (!bBridgeEnabled || OwnerToken.IsEmpty() || !ManagedRunId.IsEmpty()) return;
 	const FDateTime Stamp = IFileManager::Get().GetTimeStamp(*GetActionFilePath());
@@ -322,7 +450,13 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 	const FString ActionPath = GetActionFilePath();
 	FString RawJson;
 	TSharedPtr<FJsonObject> Action;
-	if (FFileHelper::LoadFileToString(RawJson, *ActionPath) && RawJson != LastActionPayload)
+	if (Trainer)
+	{
+		RawJson = MoveTemp(TrainerAction);
+		TrainerAction.Reset();
+	}
+	else FFileHelper::LoadFileToString(RawJson, *ActionPath);
+	if (!RawJson.IsEmpty() && RawJson != LastActionPayload)
 	{
 		if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(RawJson), Action)) Action.Reset();
 	}
@@ -518,7 +652,23 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		}
 		else
 		{
+			bool bNewRun = false;
+			auto* Disasters = GetWorld()->GetSubsystem<UAeroDisasterSubsystem>();
+			if (Action->TryGetBoolField(TEXT("new_run"), bNewRun) && bNewRun && Disasters) Disasters->BeginNewRun();
+			// Flight training asks for nothing and keeps its fixed layout and random steady wind.
+			bool bLiving = false;
+			Action->TryGetBoolField(TEXT("living"), bLiving);
+			bReportWorld = bLiving;
+			double Horizon = 0.0;
+			Action->TryGetNumberField(TEXT("horizon_seconds"), Horizon);
+			if (Disasters) Disasters->SetLivingWorld(bLiving);
+			if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>()) Living->SetHorizon(Horizon > 0.0 ? FMath::Clamp(Horizon, 60.0, 7200.0) : 0.0);
 			Drone->ResetEpisodeWithScenarioSeed(ScenarioSeed);
+			const TArray<TSharedPtr<FJsonValue>>* Range = nullptr;
+			if (Action->TryGetArrayField(TEXT("plan_seeds"), Range) && Range->Num() == 2)
+			{
+				PlanSeeds = FIntPoint(static_cast<int32>((*Range)[0]->AsNumber()), FMath::Clamp(static_cast<int32>((*Range)[1]->AsNumber()), 0, 200));
+			}
 		}
 		Drone->SetExternalControlActive(true);
 		Drone->ClearFlightCommand();
@@ -527,7 +677,7 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		LastExchangeUtc = FDateTime::UtcNow();
 		ExpiredManagedSession.Reset();
 		Clock->SetExternallyStepped(true);
-		if (ManagedRunId.IsEmpty() && !bWatchingForAction)
+		if (ManagedRunId.IsEmpty() && !Trainer && !bWatchingForAction)
 		{
 			bWatchingForAction = true;
 			GetWorld()->GetTimerManager().SetTimerForNextTick(this, &UAeroAgentBridgeSubsystem::WatchForAction);
@@ -675,6 +825,95 @@ void UAeroAgentBridgeSubsystem::ReleaseClock()
 	}
 }
 
+namespace
+{
+	TArray<TSharedPtr<FJsonValue>> Numbers(std::initializer_list<double> Values)
+	{
+		TArray<TSharedPtr<FJsonValue>> Out;
+		for (const double Value : Values) Out.Add(MakeShared<FJsonValueNumber>(FMath::IsFinite(Value) ? FMath::RoundToDouble(Value * 1000.0) / 1000.0 : 0.0));
+		return Out;
+	}
+
+	TSharedRef<FJsonValueArray> Row(std::initializer_list<double> Values) { return MakeShared<FJsonValueArray>(Numbers(Values)); }
+
+	TArray<TSharedPtr<FJsonValue>> WeatherAndGround(const FAeroWeatherState& W, const FAeroGroundState& G)
+	{
+		return Numbers({ W.PrecipitationMmPerHour, W.WindSpeedMps, W.AirTemperatureC, W.VisibilityMeters, W.CloudCoverage, G.Soil, G.Fuel, G.Snow, G.River });
+	}
+
+	/** What an agent that patrols the living world needs: its instruments, and the truth to score its reports with. */
+	void WriteWorld(UWorld& World, AAeroDronePawn& Drone, FJsonObject& Root)
+	{
+		const auto Sensors = MakeShared<FJsonObject>();
+		const auto Read = [&Sensors](const TCHAR* Name, float Value) { if (FMath::IsFinite(Value)) Sensors->SetNumberField(Name, Value); };
+		if (const auto* S = Drone.FindComponentByClass<UAeroGasSensorComponent>()) Read(TEXT("pm25"), S->GetLastMeasuredPm25UgPerM3());
+		if (const auto* S = Drone.FindComponentByClass<UAeroRainfallSensorComponent>()) Read(TEXT("rain_mm_h"), S->GetLastMeasuredMmPerHour());
+		if (const auto* S = Drone.FindComponentByClass<UAeroSeismicSensorComponent>()) Read(TEXT("seismic"), S->GetLastMeasuredIntensity());
+		if (const auto* S = Drone.FindComponentByClass<UAeroSoilMoistureSensorComponent>()) Read(TEXT("soil"), S->GetLastMeasuredMoistureFraction());
+		if (const auto* S = Drone.FindComponentByClass<UAeroWaterLevelSensorComponent>()) Read(TEXT("water_cm"), S->GetLastMeasuredDepthCm());
+		if (const auto* S = Drone.FindComponentByClass<UAeroWeatherSensorComponent>()) Read(TEXT("temperature_c"), S->GetLastMeasuredTemperatureC());
+		Root.SetObjectField(TEXT("sensors"), Sensors);
+
+		const auto* Living = World.GetSubsystem<UAeroLivingWorldSubsystem>();
+		if (!Living || !Living->IsRunning()) return;
+		const double Now = Living->GetPlanTime();
+		Root.SetNumberField(TEXT("world_seconds"), Now);
+		Root.SetNumberField(TEXT("hour"), Living->GetPlan().HourAt(Now));
+		Root.SetArrayField(TEXT("weather"), WeatherAndGround(Living->GetPlan().WeatherAt(Now), Living->GetGroundState()));
+		auto* Disasters = World.GetSubsystem<UAeroDisasterSubsystem>();
+		TArray<FAeroDisasterInstance> Instances;
+		if (Disasters) Disasters->GetInstances(Instances);
+		TArray<TSharedPtr<FJsonValue>> Hazards;
+		for (const FAeroDisasterInstance& Instance : Instances)
+		{
+			const auto Entry = MakeShared<FJsonObject>();
+			Entry->SetStringField(TEXT("id"), Instance.InstanceId);
+			Entry->SetStringField(TEXT("type"), AeroDisasterNames::TypeToName(Instance.DisasterType));
+			Entry->SetStringField(TEXT("cause"), Disasters->GetCause(Instance.InstanceId));
+			Entry->SetArrayField(TEXT("at"), Numbers({ Instance.Origin.X, Instance.Origin.Y, Instance.Origin.Z }));
+			Entry->SetNumberField(TEXT("elapsed"), Instance.ElapsedSimSeconds);
+			Entry->SetNumberField(TEXT("severity"), Instance.Severity);
+			Entry->SetNumberField(TEXT("radius_cm"), Instance.AffectedRadiusCm);
+			Hazards.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		Root.SetArrayField(TEXT("hazards"), Hazards);
+	}
+
+	/** The terrain survey and the plans of many worlds, for training away from the simulator. */
+	void WritePlans(UWorld& World, const FIntPoint& Seeds, FJsonObject& Root)
+	{
+		auto* Living = World.GetSubsystem<UAeroLivingWorldSubsystem>();
+		if (!Living) return;
+		const FAeroTerrainSurvey& Survey = Living->GetSurvey();
+		TArray<TSharedPtr<FJsonValue>> Cells, Plans;
+		for (const FAeroTerrainCell& Cell : Survey.Cells)
+		{
+			Cells.Add(Row({ Cell.Ground.Z, Cell.Slope, Cell.HollowM, static_cast<double>(Cell.Trees), Cell.bBuilt ? 1.0 : 0.0, Cell.bValid ? 1.0 : 0.0 }));
+		}
+		for (int32 Seed = Seeds.X; Seed < Seeds.X + Seeds.Y; ++Seed)
+		{
+			const FAeroWorldPlan Plan = FAeroWorldPlan::Make(Seed, Living->GetHorizon(), Survey);
+			TArray<TSharedPtr<FJsonValue>> Timeline, Hazards;
+			for (double Time = 0.0; Time < Plan.Horizon; Time += 10.0) Timeline.Add(MakeShared<FJsonValueArray>(WeatherAndGround(Plan.WeatherAt(Time), Plan.GroundAt(Time))));
+			for (const FAeroPlannedHazard& Hazard : Plan.Hazards)
+			{
+				Hazards.Add(Row({ static_cast<double>(AeroDataset::GetLabelClassIndex(Hazard.Type)), Hazard.Origin.X, Hazard.Origin.Y, Hazard.Origin.Z, Hazard.Time, Hazard.Severity }));
+			}
+			const auto Entry = MakeShared<FJsonObject>();
+			Entry->SetNumberField(TEXT("seed"), Seed);
+			Entry->SetNumberField(TEXT("start_hour"), Plan.StartHour);
+			Entry->SetNumberField(TEXT("wind_heading"), Plan.WindHeading);
+			Entry->SetArrayField(TEXT("timeline"), Timeline);
+			Entry->SetArrayField(TEXT("hazards"), Hazards);
+			Plans.Add(MakeShared<FJsonValueObject>(Entry));
+		}
+		Root.SetArrayField(TEXT("survey"), Cells);
+		Root.SetNumberField(TEXT("survey_spacing_cm"), Survey.SpacingCm);
+		Root.SetNumberField(TEXT("horizon_seconds"), Living->GetHorizon());
+		Root.SetArrayField(TEXT("plans"), Plans);
+	}
+}
+
 void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Error)
 {
 	AAeroDronePawn* Drone = CachedDrone.Get();
@@ -771,8 +1010,15 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 	Root->SetBoolField(TEXT("done"),
 		bTerminated || bTruncated);
 
+	if (bReportWorld && ManagedRunId.IsEmpty()) WriteWorld(*GetWorld(), *Drone, *Root);
+	if (PlanSeeds.Y > 0)
+	{
+		WritePlans(*GetWorld(), PlanSeeds, *Root);
+		PlanSeeds = FIntPoint::ZeroValue;
+	}
+
 	FString Serialized;
-	const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Serialized);
+	const auto Writer = TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Serialized);
 	if (!FJsonSerializer::Serialize(Root, Writer))
 	{
 		Writer->Close();
@@ -780,6 +1026,11 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 		return;
 	}
 	Writer->Close();
+	if (Trainer)
+	{
+		SendToTrainer(Serialized);
+		return;
+	}
 
 	const FString ObservationPath = GetObservationFilePath();
 	const FString PendingPath = ObservationPath + TEXT(".tmp");

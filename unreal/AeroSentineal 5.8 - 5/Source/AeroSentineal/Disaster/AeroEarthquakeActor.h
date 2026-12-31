@@ -6,7 +6,6 @@
 #include "Disaster/AeroDisasterActor.h"
 #include "AeroEarthquakeActor.generated.h"
 
-class UStaticMeshComponent;
 
 /**
  * Earthquake.
@@ -42,10 +41,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Earthquake")
 	float PeakVisibilityLossFraction = 0.35f;
 
-	/** Ground rupture, a slab laid flat across the footprint. */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Earthquake")
-	TObjectPtr<UStaticMeshComponent> Rupture;
-
 	/**
 	 * Normalised seismic intensity this instance produces at a world point, 0..1.
 	 *
@@ -66,5 +61,18 @@ public:
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
 
 protected:
-	virtual void ApplyDisasterState() override;
+	virtual void DrawHazard() override;
+
+private:
+	/** A crack running out from the epicentre: its line on the ground, and the ground on both sides. */
+	struct FCrack { TArray<FVector> Left, Middle, Right; float Width = 0.0f; };
+	TArray<FCrack> Cracks;
+	TArray<FVector> Rocks;
+	UPROPERTY(Transient)
+	TObjectPtr<class UProceduralMeshComponent> Ground;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Loose;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Dust;
+	float DrawnReach = -1.0f, DrawnTrace = -1.0f;
 };

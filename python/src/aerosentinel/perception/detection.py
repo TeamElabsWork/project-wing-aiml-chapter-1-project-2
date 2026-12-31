@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Protocol
 
 from aerosentinel_schemas import Detection, HazardType, Observation
@@ -71,9 +72,14 @@ class YoloDetector:
     Needs `pip install -e "python[ml]"`. Train with perception/train_yolo.py.
     """
     CLASS_TO_HAZARD = {"flood": HazardType.FLOOD, "fire": HazardType.FIRE, "smoke": HazardType.SMOKE,
-                       "landslide": HazardType.LANDSLIDE, "crack": HazardType.STRUCTURAL_CRACK}
+                       "landslide": HazardType.LANDSLIDE, "crack": HazardType.STRUCTURAL_CRACK,
+                       # The names Unreal's label files use. Its Earthquake, StormDamage and Avalanche
+                       # classes have no image hazard here.
+                       "Flood": HazardType.FLOOD, "ForestFire": HazardType.FIRE,
+                       "Landslide": HazardType.LANDSLIDE, "StructuralDamage": HazardType.STRUCTURAL_CRACK}
 
     def __init__(self, weights: str, conf: float = 0.25) -> None:
+        os.environ.setdefault("YOLO_OFFLINE", "true")  # weights are local; send no usage statistics
         from ultralytics import YOLO  # lazy: heavy import
         self.model, self.conf, self.version = YOLO(weights), conf, f"yolo:{weights}"
 

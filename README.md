@@ -176,33 +176,19 @@ node --experimental-strip-types --test dashboard/tests/*.test.mjs
 
 The automated CI checks Python and dashboard code. Unreal Engine builds and interactive simulation runs are not currently part of that CI workflow.
 
-## What remains before Unreal RL training
-
-**The PPO trainer is written; a long training run is not the next step yet.** The Unreal bridge and training loop need a controlled runtime check first. The latest Unreal attempts in this environment did not complete: an Editor DLL lock prevented linking, the standalone target reported `bIsSpatiallyLoaded` compile errors in `AeroDockingStation.cpp` and `AeroDronePawn.cpp`, and a rendered launch ran out of virtual memory.
-
-Work through these gates in order:
-
-1. **Get a clean Unreal 5.8 build and launch.** Resolve the compile errors, close any Editor process holding the module DLL, and open `L_Gangtok` in PIE. Use a rendered run when checking camera output; a headless or `-nullrhi` run cannot validate image capture.
-2. **Verify the complete RL transition.** Confirm reset, action submission, simulation advancement, reward calculation, and the next observation all refer to the same session and step. Check that the drone moves and that observations contain the expected 21 policy values.
-3. **Verify fresh sensor data end to end.** Confirm RGB and thermal files are created and their references resolve; ingest fresh Unreal records and check the API, WebSocket proxy, and dashboard. Seismic contract and API support are implemented; confirm fresh Unreal Seismic records appear in the live data path as well.
-4. **Run only a short PPO smoke test.** After the rendered sensor check, start one standalone Unreal session with `.\scripts\start_valley.ps1 -Profile Training`; it uses null RHI because the 21-value policy input has no camera pixels. The runtime-enforced episode limit is 60 simulated seconds, actions remain 0.1 seconds, polling defaults to 0.005 seconds, and PPO defaults to CPU with a batch size of 256. Reload the resulting `.pt` checkpoint and compare held-out performance with the same-seed random baseline before increasing training time.
-5. **Validate parallelism separately.** Parallel PPO collection is not implemented. First test two Unreal instances with separate bridge directories and confirm they fit in available memory; only then add multi-environment collection.
-6. **Validate deployment integrations separately.** PostgreSQL/PostGIS and MinIO service-level checks remain outstanding. They are not prerequisites for a local SQLite-based Unreal PPO smoke test.
-
-Install the optional RL dependencies from the repository root:
+## Train the models
 
 ```powershell
-$venv = Join-Path (Resolve-Path '.').Path '.venv'
-$env:PIP_CACHE_DIR = Join-Path $venv 'pip-cache'
-$env:TEMP = Join-Path $venv 'tmp'
-$env:TMP = $env:TEMP
-New-Item -ItemType Directory -Force $env:PIP_CACHE_DIR, $env:TEMP | Out-Null
-& (Join-Path $venv 'Scripts\python.exe') -m pip install `
-  --cache-dir $env:PIP_CACHE_DIR `
-  -e .\packages\schemas -e ".\python[rl]"
+.\scripts\train.ps1 fly
 ```
 
-After gates 1–3 pass, the documented single-instance short-run command and full evaluation procedure are in [docs/ml-training.md](docs/ml-training.md). Training has **not** been run from this repository state. Physical hardware, real-flight validation, and ROS 2/PX4 integration are outside this simulation-only milestone.
+This starts its own headless simulation of `L_Gangtok`, trains a flight policy and tests it on unseen scenarios.
+`patrol` trains an agent that finds and reports disasters in a changing world, and `patrol-test` examines it.
+`data`, `risk` and `detect` do the same for the risk forecast and the hazard detector. See
+[docs/ml-training.md](docs/ml-training.md) for setup, options, measured results and limits.
+
+Everything it produces is for simulation only. Still outstanding: PostgreSQL/PostGIS and MinIO checks against
+live services, a CI build of the Unreal project, and all hardware, real-flight and ROS 2/PX4 work.
 
 ## Repository map
 

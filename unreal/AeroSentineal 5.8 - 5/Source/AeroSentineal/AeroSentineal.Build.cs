@@ -39,6 +39,8 @@ public class AeroSentineal : ModuleRules
 				"ProceduralMeshComponent",
 				"RenderCore",
 				"RHI",
+				"Sockets",
+				"Networking",
 				"Niagara",
 				"UMG",
 				"Slate",

@@ -853,8 +853,16 @@ void AAeroDronePawn::ResetEpisodeWithScenarioSeed(int32 ScenarioSeed, bool bRese
 		Flight.Airframe.MotorTimeConstantS *= Random.Range(0.8, 1.2);
 		if (AAeroWeatherDirector* Director = FindWeather())
 		{
-			Director->SetManualWeatherActive(true);
-			Director->SetWindSpeedMps(static_cast<float>(Random.Range(0.0, FMath::Max(MaxEpisodeWindMps, 0.0f))));
+			const double Wind = Random.Range(0.0, FMath::Max(MaxEpisodeWindMps, 0.0f));
+			if (Director->IsFollowingLivingWorld())
+			{
+				Flight.Wind.Reset(Seed, Director->GetWindHeading());
+			}
+			else
+			{
+				Director->SetManualWeatherActive(true);
+				Director->SetWindSpeedMps(static_cast<float>(Wind));
+			}
 		}
 	}
 

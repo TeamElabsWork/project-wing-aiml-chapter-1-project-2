@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_left, bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,8 @@ _DISASTER_TO_HAZARD = {
     "Landslide": "landslide",
     "StructuralDamage": "structural_crack",
 }
+# Unreal also simulates these. They are valid records, but no risk model forecasts them.
+_KNOWN_DISASTERS = {"None", "Earthquake", "StormDamage", "Avalanche", *_DISASTER_TO_HAZARD}
 
 
 class UnrealDatasetError(ValueError):
@@ -172,11 +175,17 @@ def _parse_sensor_file(path: Path, root: Path) -> tuple[UnrealRecord | None, int
     phase = ground_truth.get("disaster_phase", "Idle")
     if not isinstance(disaster, str) or not isinstance(phase, str):
         raise UnrealDatasetError(f"{path}: ground-truth disaster type and phase must be strings")
-    if disaster not in {"None", *_DISASTER_TO_HAZARD}:
+    if disaster not in _KNOWN_DISASTERS:
         raise UnrealDatasetError(f"{path}: unsupported disaster_type {disaster!r}")
-    active_hazards = frozenset({_DISASTER_TO_HAZARD[disaster]}) if (
-        disaster in _DISASTER_TO_HAZARD and phase in _ACTIVE_PHASES
-    ) else frozenset()
+    # The top-level fields hold only the strongest hazard here; "instances" lists every overlapping one.
+    instances = ground_truth.get("instances") or [ground_truth]
+    if not isinstance(instances, list) or not all(isinstance(item, dict) for item in instances):
+        raise UnrealDatasetError(f"{path}: ground_truth.instances must be a list of objects")
+    active_hazards = frozenset(
+        _DISASTER_TO_HAZARD[item["disaster_type"]]
+        for item in instances
+        if item.get("disaster_type") in _DISASTER_TO_HAZARD and item.get("disaster_phase") in _ACTIVE_PHASES
+    )
 
     feature_values: dict[str, float | None] = {name: None for name in FEATURE_NAMES}
     for name, value in _sensor_features(sensor, document, path).items():
@@ -219,7 +228,7 @@ def _parse_timeline_file(path: Path, root: Path) -> list[tuple[TimelineEvent, in
         sim_seconds = _number(document.get("sim_seconds"), path=path, field=f"line {line_number}.sim_seconds")
         disaster = document.get("disaster_type")
         phase = document.get("disaster_phase")
-        if disaster not in {"None", *_DISASTER_TO_HAZARD} or not isinstance(phase, str):
+        if disaster not in _KNOWN_DISASTERS or not isinstance(phase, str):
             raise UnrealDatasetError(f"{path}:{line_number}: invalid disaster type or phase")
         origin = document.get("origin_cm")
         if not isinstance(origin, dict):
@@ -290,8 +299,10 @@ def load_unreal_dataset(root: str | Path) -> UnrealDataset:
 
     pending_records: list[tuple[UnrealRecord, int | None, str, Path]] = []
     outside_zones = 0
-    for path in sensor_paths:
-        record, seed, run_id = _parse_sensor_file(path, dataset_root)
+    # Nearly all of the time goes on Windows opening tens of thousands of small files, so open many at once.
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        parsed_records = list(pool.map(lambda path: _parse_sensor_file(path, dataset_root), sensor_paths, chunksize=64))
+    for path, (record, seed, run_id) in zip(sensor_paths, parsed_records, strict=True):
         if record is None:
             outside_zones += 1
             continue

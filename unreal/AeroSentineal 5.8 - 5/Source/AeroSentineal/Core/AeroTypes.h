@@ -35,8 +35,11 @@ enum class EAeroDisasterType : uint8
 	ForestFire			UMETA(DisplayName = "Forest Fire"),
 	Landslide			UMETA(DisplayName = "Landslide"),
 	StructuralDamage	UMETA(DisplayName = "Structural Damage"),
-	Earthquake			UMETA(DisplayName = "Earthquake")
+	Earthquake			UMETA(DisplayName = "Earthquake"),
+	StormDamage			UMETA(DisplayName = "Storm Damage"),
+	Avalanche			UMETA(DisplayName = "Avalanche")
 };
+ENUM_RANGE_BY_FIRST_AND_LAST(EAeroDisasterType, EAeroDisasterType::None, EAeroDisasterType::Avalanche);
 
 /** Life-cycle phase of a single disaster instance. Progression is driven by the sim clock. */
 UENUM(BlueprintType)
@@ -407,6 +410,10 @@ namespace AeroDisasterNames
 			return TEXT("StructuralDamage");
 			case EAeroDisasterType::Earthquake:
 				return TEXT("Earthquake");
+		case EAeroDisasterType::StormDamage:
+			return TEXT("StormDamage");
+		case EAeroDisasterType::Avalanche:
+			return TEXT("Avalanche");
 		case EAeroDisasterType::None:
 		default:
 			return TEXT("None");

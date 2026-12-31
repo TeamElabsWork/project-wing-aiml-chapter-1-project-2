@@ -4,10 +4,9 @@
 
 #include "CoreMinimal.h"
 #include "Disaster/AeroDisasterActor.h"
+#include "Disaster/AeroHazardVisuals.h"
 #include "AeroLandslideActor.generated.h"
 
-class UStaticMeshComponent;
-class UNiagaraComponent;
 
 /**
  * Slope failure.
@@ -63,16 +62,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Landslide")
 	float PeakVisibilityLossFraction = 0.5f;
 
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Landslide")
-	TObjectPtr<UStaticMeshComponent> DebrisMass;
-
-	/** Tumbling rock and dust kicked up along the slide. Driven by "Severity", scaled to the footprint. */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Landslide")
-	TObjectPtr<UNiagaraComponent> DebrisFX;
-
-	/** Last severity pushed to the debris system, so an unchanged frame does not re-set it. */
-	float DebrisFXSeverity = -1.0f;
-
 	/** World position the debris front has reached, cm. */
 	UFUNCTION(BlueprintPure, Category = "Aero|Disaster|Landslide")
 	FVector GetDebrisFrontLocation() const;
@@ -86,12 +75,45 @@ public:
 	float ComputeRunoutDistanceCm() const;
 
 	virtual FVector GetFootprintCentre() const override;
+	virtual FAeroGroundTruth GetGroundTruthAtLocation(const FVector& WorldLocation) const override;
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
 
 protected:
-	virtual void ApplyDisasterState() override;
+	virtual void DrawHazard() override;
+	virtual void ChangeWorld(bool bActive) override;
+	virtual float ComputeAffectedRadiusCm(float InSeverity) const override;
+
+	/** What slides: earth and rock here, snow in an avalanche. */
+	const TCHAR* SheetMaterial = TEXT("M_AeroHazardEarth");
+	FLinearColor SheetColour = FLinearColor(0.175f, 0.105f, 0.060f, 1.0f);
+	FLinearColor RockColour = FLinearColor(0.21f, 0.17f, 0.135f);
+	FLinearColor CloudFrom = FLinearColor(0.16f, 0.115f, 0.075f), CloudTo = FLinearColor(0.24f, 0.20f, 0.16f);
+	float CloudSizeCm = 1700.0f, CloudOpacity = 0.38f;
+	int32 RockCount = 170;
 
 private:
+	/** Heights of the ground along and across the track, so moving debris follows it. */
+	void SurveyTrack() const;
+	FVector TrackPoint(double Along, double Across) const;
+	/** Half the width of the track at a distance from the crest: a narrow scar that fans out at the toe. */
+	double TrackHalfWidth(double Along) const;
+	/** Depth of the material at a point of the track, negative where there is none. */
+	double SheetDepth(double Along, double Across) const;
+	/** Distance the front has come, cm. */
+	double GetFrontCm() const;
+	bool GetTrackPosition(const FVector& WorldLocation, double& Along, double& Across) const;
+	static constexpr int32 TrackRows = 57;
+	static constexpr int32 TrackColumns = 11;
+	mutable TArray<float> TrackZ;
+	mutable double TrackLength = 0.0;
+	FAeroTakenTrees Trees;
+	UPROPERTY(Transient)
+	TObjectPtr<class UProceduralMeshComponent> Sheet;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Rocks;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Cloud;
+
 	/** -1 until the first probe. */
 	mutable float CachedRunoutCm = -1.0f;
 };

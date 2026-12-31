@@ -26,6 +26,11 @@
 #include "World/AeroPatrolSubsystem.h"
 #include "HAL/IConsoleManager.h"
 #include "Core/AeroDatasetManifest.h"
+#include "Disaster/AeroStormDamageActor.h"
+#include "Disaster/AeroAvalancheActor.h"
+#include "EngineUtils.h"
+#include "World/AeroLivingWorldSubsystem.h"
+#include "World/AeroWeatherDirector.h"
 
 namespace
 {
@@ -45,7 +50,14 @@ namespace
 		{ EAeroDisasterType::Earthquake,       EAeroZoneId::Hilly }
 	};
 
-	const TCHAR* AnomalyHelp = TEXT("aero.Anomaly flood|landslide|fire|damage|quake [here|zone], or aero.Anomaly status|clear");
+	/** Zone for a hazard called up by hand. */
+	EAeroZoneId ZoneFor(EAeroDisasterType Type)
+	{
+		const auto* Placement = Algo::FindBy(GScenarioLayout, Type, &FDisasterPlacement::Type);
+		return Placement ? Placement->Zone : Type == EAeroDisasterType::StormDamage ? EAeroZoneId::Forest : EAeroZoneId::Hilly;
+	}
+
+	const TCHAR* AnomalyHelp = TEXT("aero.Anomaly flood|landslide|fire|damage|quake|storm|avalanche [here|zone], or aero.Anomaly status|clear");
 	FAutoConsoleCommand AnomalyCommand(TEXT("aero.Anomaly"), AnomalyHelp,
 		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda(
 			[](const TArray<FString>& Args, UWorld* World, FOutputDevice& Out)
@@ -66,6 +78,11 @@ void UAeroDisasterSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
 	Super::OnWorldBeginPlay(InWorld);
 
+	bLivingWorld = GetDefault<UAeroSimSettings>()->bLivingWorld;
+	if (auto* Clock = InWorld.GetSubsystem<UAeroSimClockSubsystem>())
+	{
+		Clock->OnEnvironmentSlice.AddUObject(this, &UAeroDisasterSubsystem::WatchLivingWorld);
+	}
 	if (bAutoStartScenario)
 	{
 		StartScenario(DefaultScenarioSeed);
@@ -315,13 +332,32 @@ void UAeroDisasterSubsystem::StartScenario(int32 Seed)
 
 	int32 SpawnedCount = 0;
 
-	for (const FDisasterPlacement& Placement : GScenarioLayout)
+	auto* Living = World->GetSubsystem<UAeroLivingWorldSubsystem>();
+	Causes.Reset();
+	if (bLivingWorld && Living)
+	{
+		Living->Begin(Seed, ScenarioStartSimSeconds);
+		SpawnedCount = SpawnPlannedHazards();
+		for (TActorIterator<AAeroWeatherDirector> Director(World); Director; ++Director)
+		{
+			// Before play has begun for the director, it starts following by itself.
+			if (Director->HasActorBegunPlay()) Director->FollowLivingWorld();
+		}
+	}
+	else
+	{
+		if (Living) Living->Stop();
+		for (TActorIterator<AAeroWeatherDirector> Director(World); Director; ++Director) Director->StopFollowingLivingWorld();
+	}
+
+	if (!bLivingWorld) for (const FDisasterPlacement& Placement : GScenarioLayout)
 	{
 		const FVector SpawnOrigin = ResolveSpawnOrigin(Placement.Zone, Stream, Anchor);
 
 		// Stagger the triggers so the drone never faces all four at once: an episode has to contain a
 		// decision about where to spend its battery, not a single four-way emergency.
-		const float TriggerDelay = 15.0f + Stream.FRandRange(0.0f, 150.0f);
+		const float TriggerDelay = 15.0f + Stream.FRandRange(0.0f,
+			FMath::Max(GetDefault<UAeroSimSettings>()->HazardStartSpreadSimSeconds, 0.0f));
 
 		if (SpawnOne(Placement.Type, SpawnOrigin, TriggerDelay, Stream))
 		{
@@ -343,6 +379,50 @@ void UAeroDisasterSubsystem::StartScenario(int32 Seed)
 		Seed, SpawnedCount, ScenarioStartSimSeconds);
 }
 
+int32 UAeroDisasterSubsystem::SpawnPlannedHazards()
+{
+	const auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>();
+	const FAeroWorldPlan& Plan = Living->GetPlan();
+	const double Offset = Living->GetStartSimSeconds() - ScenarioStartSimSeconds;
+	FRandomStream Stream(Plan.Seed);
+	int32 Count = 0;
+	for (const FAeroPlannedHazard& Hazard : Plan.Hazards)
+	{
+		if (AAeroDisasterActor* Actor = SpawnOne(Hazard.Type, Hazard.Origin, static_cast<float>(Offset + Hazard.Time), Stream))
+		{
+			Actor->PeakSeverity = Hazard.Severity;
+			Causes.Add(Actor->InstanceId, Hazard.Cause);
+			UE_LOG(LogAeroSentinel, Log, TEXT("Living world: %s at +%.0f s, %s"),
+				*AeroDisasterNames::TypeToName(Hazard.Type), Offset + Hazard.Time, *Hazard.Cause);
+			++Count;
+		}
+	}
+	return Count;
+}
+
+AAeroDisasterActor* UAeroDisasterSubsystem::ShowHazard(EAeroDisasterType Type, const FVector& Where, float SecondsSinceStart)
+{
+	const auto* Clock = GetWorld()->GetSubsystem<UAeroSimClockSubsystem>();
+	FRandomStream Stream(1);
+	const double Elapsed = Clock ? Clock->GetSimulationSeconds() - ScenarioStartSimSeconds : 0.0;
+	AAeroDisasterActor* Actor = SpawnOne(Type, Where, static_cast<float>(Elapsed - SecondsSinceStart), Stream);
+	if (Actor) Actor->PeakSeverity = 1.0f;
+	return Actor;
+}
+
+void UAeroDisasterSubsystem::WatchLivingWorld(float DeltaSeconds)
+{
+	auto* Living = bScenarioRunning && bLivingWorld ? GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>() : nullptr;
+	if (!Living || !Living->IsRunning() || Living->GetPlanTime() < Living->GetPlan().Horizon) return;
+	Living->Continue();
+	const TArray<TObjectPtr<AAeroDisasterActor>> Old = SpawnedInstances;
+	for (AAeroDisasterActor* Actor : Old)
+	{
+		if (IsValid(Actor) && Actor->Phase == EAeroDisasterPhase::Terminated) Actor->Destroy();
+	}
+	SpawnPlannedHazards();
+}
+
 void UAeroDisasterSubsystem::StopScenario()
 {
 	DestroyScenarioInstances(true);
@@ -352,6 +432,13 @@ void UAeroDisasterSubsystem::ResetScenario(int32 Seed)
 {
 	DestroyScenarioInstances(false);
 	StartScenario(Seed);
+}
+
+void UAeroDisasterSubsystem::BeginNewRun()
+{
+	// The recorder goes too: it keeps the path of the run it was spawned in.
+	DestroyScenarioInstances(true);
+	ScenarioRunId.Reset();
 }
 
 void UAeroDisasterSubsystem::EndExperimentRecording(const FString& ExpectedRun)
@@ -413,7 +500,8 @@ void UAeroDisasterSubsystem::RunAnomalyCommand(const TArray<FString>& Args, FOut
 	const TMap<FString, EAeroDisasterType> Types = {
 		{TEXT("flood"), EAeroDisasterType::Flood}, {TEXT("landslide"), EAeroDisasterType::Landslide},
 		{TEXT("fire"), EAeroDisasterType::ForestFire}, {TEXT("damage"), EAeroDisasterType::StructuralDamage},
-		{TEXT("quake"), EAeroDisasterType::Earthquake}};
+		{TEXT("quake"), EAeroDisasterType::Earthquake}, {TEXT("storm"), EAeroDisasterType::StormDamage},
+		{TEXT("avalanche"), EAeroDisasterType::Avalanche}};
 	const auto* Type = Types.Find(Cmd);
 	const FString Site = Args.Num() > 1 ? Args[1].ToLower() : TEXT("here");
 	if (!Type || Args.Num() > 2 || (Site != TEXT("here") && Site != TEXT("zone")))
@@ -434,9 +522,8 @@ void UAeroDisasterSubsystem::RunAnomalyCommand(const TArray<FString>& Args, FOut
 	AAeroZoneVolume* Zone = nullptr;
 	if (Site == TEXT("zone"))
 	{
-		const auto* Placement = Algo::FindBy(GScenarioLayout, *Type, &FDisasterPlacement::Type);
 		const auto* Regions = World->GetSubsystem<UAeroRegionSubsystem>();
-		Zone = Regions && Placement ? Regions->GetZoneVolume(Placement->Zone) : nullptr;
+		Zone = Regions ? Regions->GetZoneVolume(ZoneFor(*Type)) : nullptr;
 		if (!Zone)
 		{
 			Output.Log(TEXT("That hazard zone is not loaded. Fly closer or use here."));
@@ -471,6 +558,8 @@ void UAeroDisasterSubsystem::RunAnomalyCommand(const TArray<FString>& Args, FOut
 
 bool UAeroDisasterSubsystem::StartRainLandslide(const FVector& Site)
 {
+	const auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>();
+	if (Living && Living->IsRunning()) return true; // its own soil decides about landslides
 	const auto* Clock = GetWorld()->GetSubsystem<UAeroSimClockSubsystem>();
 	FHitResult Ground;
 	if (!bScenarioRunning || !Clock || !AAeroHighlandLandscape::TraceTerrain(*GetWorld(), Site, Ground)) return false;
@@ -559,6 +648,7 @@ void UAeroDisasterSubsystem::DestroyScenarioInstances(bool bDestroyRecorder)
 
 	Instances.RemoveAll([](const TObjectPtr<AAeroDisasterActor>& Entry) { return !IsValid(Entry); });
 
+	if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>()) Living->Stop();
 	bScenarioRunning = false;
 }
 
@@ -616,6 +706,10 @@ TSubclassOf<AAeroDisasterActor> UAeroDisasterSubsystem::ResolveActorClass(EAeroD
 		return AAeroLandslideActor::StaticClass();
 	case EAeroDisasterType::StructuralDamage:
 		return AAeroStructureActor::StaticClass();
+	case EAeroDisasterType::StormDamage:
+		return AAeroStormDamageActor::StaticClass();
+	case EAeroDisasterType::Avalanche:
+		return AAeroAvalancheActor::StaticClass();
 	case EAeroDisasterType::Earthquake:
 		return Settings->EarthquakeActorClass.IsNull() ? AAeroEarthquakeActor::StaticClass() : Settings->EarthquakeActorClass.LoadSynchronous();
 	default:

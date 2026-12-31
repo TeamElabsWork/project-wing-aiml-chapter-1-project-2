@@ -38,7 +38,10 @@ _OBSERVATION_SCALE = np.asarray(
     dtype=np.float32,
 )
 _OBSERVATION_CLIP = 10.0
-OBSERVATION_SIZE = len(_OBSERVATION_SCALE)
+SIMULATOR_VALUES = len(_OBSERVATION_SCALE)
+OBSERVATION_SIZE = SIMULATOR_VALUES + 4
+# Horizontal pairs Unreal reports along the world's axes: position, velocity, goal and wind.
+_WORLD_PAIRS = ((0, 1), (3, 4), (9, 10), (17, 18))
 
 
 class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
@@ -46,8 +49,10 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
 
     The action is a normalized heading-frame velocity setpoint (forward, right, up) plus yaw
     rate; the simulated autopilot, thrust limits and wind decide how closely it is followed.
-    The observation is a normalized 21-value proprioceptive and sensor vector, ending in roll,
-    pitch, yaw rate, wind, and downward and forward range. This environment is for Unreal simulation training only, not hardware or flight use.
+    The observation is Unreal's 21 proprioceptive and sensor values, normalized, with horizontal
+    vectors turned into the same heading frame as the action. Four more values give the direction to
+    the goal and the logarithm of its distance, which stay readable from 400 m down to the last few.
+    This environment is for Unreal simulation training only, not hardware or flight use.
     """
 
     metadata: dict[str, Any] = {"render_modes": []}
@@ -60,6 +65,7 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         bridge_poll_interval_seconds: float = 0.005,
         max_speed_cm_s: float = 3_000.0,
         max_yaw_rate_deg_s: float = 120.0,
+        bridge_port: int | None = None,
     ) -> None:
         super().__init__()
         self.max_speed_cm_s = max_speed_cm_s
@@ -70,6 +76,7 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
             poll_interval_seconds=bridge_poll_interval_seconds,
             max_speed_cm_s=max_speed_cm_s,
             max_yaw_rate_deg_s=max_yaw_rate_deg_s,
+            port=bridge_port,
         )
         self.action_space = spaces.Box(low=-1.0, high=1.0, shape=(4,), dtype=np.float32)
         self.observation_space = spaces.Box(
@@ -148,16 +155,31 @@ class UnrealDroneEnv(gym.Env[np.ndarray, np.ndarray]):
         )
 
     def close(self) -> None:
-        if not self._episode_done and not self.bridge.done:
-            self.bridge.stop()
-        self._episode_done = True
+        try:
+            if not self._episode_done and not self.bridge.done:
+                self.bridge.stop()
+        finally:
+            self._episode_done = True
+            self.bridge.close()
 
     @staticmethod
     def _to_policy_observation(observation: UnrealAgentObservation) -> np.ndarray:
-        values = np.asarray(observation.values, dtype=np.float32)
-        if values.shape != (OBSERVATION_SIZE,) or not np.isfinite(values).all():
-            raise ValueError(f"Unreal policy observation must contain {OBSERVATION_SIZE} finite values")
-        return np.clip(values / _OBSERVATION_SCALE, -_OBSERVATION_CLIP, _OBSERVATION_CLIP)
+        values = np.array(observation.values, dtype=np.float64)
+        if values.shape != (SIMULATOR_VALUES,) or not np.isfinite(values).all():
+            raise ValueError(f"Unreal policy observation must contain {SIMULATOR_VALUES} finite values")
+        yaw = math.radians(values[6])
+        cosine, sine = math.cos(yaw), math.sin(yaw)
+        for x, y in _WORLD_PAIRS:
+            values[x], values[y] = (
+                cosine * values[x] + sine * values[y],
+                cosine * values[y] - sine * values[x],
+            )
+        goal = values[9:12]
+        distance_cm = float(np.linalg.norm(goal))
+        policy_values = np.concatenate(
+            (values / _OBSERVATION_SCALE, goal / max(distance_cm, 1.0), [math.log1p(distance_cm / 100.0) / 6.0])
+        )
+        return np.clip(policy_values, -_OBSERVATION_CLIP, _OBSERVATION_CLIP).astype(np.float32)
 
     @staticmethod
     def _info(

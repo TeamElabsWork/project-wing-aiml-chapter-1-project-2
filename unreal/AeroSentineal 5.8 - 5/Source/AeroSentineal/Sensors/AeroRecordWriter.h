@@ -50,6 +50,9 @@ namespace AeroRecord
 	 */
 	AEROSENTINEAL_API bool ResolveRegion(const UWorld* World, const FVector& WorldLocation, FString& OutRegionId, FString& OutRegionName);
 
+	/** False with -AeroNoRecords: flight-policy training needs no files, and would write thousands an hour. */
+	AEROSENTINEAL_API bool IsRecording();
+
 	/** <dataset root>/<SensorName>/<DroneId>/ — where this sensor's records belong. */
 	AEROSENTINEAL_API FString BuildSensorDirectory(const UAeroSensorComponent* Sensor);
 

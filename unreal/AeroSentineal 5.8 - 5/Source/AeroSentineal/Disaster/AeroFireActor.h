@@ -78,12 +78,6 @@ public:
 	float PeakLightIntensityLumens = 20000.0f;
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Fire")
-	TObjectPtr<UStaticMeshComponent> FireCore;
-
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Fire")
-	TObjectPtr<UStaticMeshComponent> SmokeColumn;
-
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Fire")
 	TObjectPtr<UPointLightComponent> FireLight;
 
 	virtual FAeroGroundTruth GetGroundTruthAtLocation(const FVector& WorldLocation) const override;
@@ -91,6 +85,16 @@ public:
 	virtual float GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation) const override;
 
 protected:
-	virtual void ApplyDisasterState() override;
+	virtual void DrawHazard() override;
+	virtual void ChangeWorld(bool bActive) override;
 	virtual float ComputeAffectedRadiusCm(float InSeverity) const override;
+
+private:
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Flames;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Smoke;
+	/** What can burn: the trees within reach and undergrowth between them, nearest first. */
+	TArray<FVector> Fuel;
+	bool bGroundBurnt = false;
 };

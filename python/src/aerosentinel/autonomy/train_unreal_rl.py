@@ -5,7 +5,10 @@ import argparse
 import csv
 import json
 import math
+import re
 import time
+from collections import deque
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,35 @@ def _load_environment() -> Any:
             'python -m pip install -e packages/schemas -e "python[rl]"'
         ) from exc
     return UnrealDroneEnv
+
+
+def _make_environment(args: argparse.Namespace) -> Any:
+    options = {} if args.bridge_port is None else {"bridge_port": args.bridge_port}
+    return _load_environment()(
+        args.bridge_directory,
+        bridge_timeout_seconds=args.bridge_timeout,
+        bridge_poll_interval_seconds=args.bridge_poll_interval,
+        **options,
+    )
+
+
+def _reset_with_retry(environment: Any, *, seed: int | None = None, wait_seconds: float = 60.0) -> Any:
+    """Start an episode, allowing for a simulation that was stalled or is still coming back."""
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            return environment.reset(seed=seed) if seed is not None else environment.reset()
+        except OSError as exc:  # TimeoutError and ConnectionError included
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"The Unreal simulation stopped answering: {exc}") from exc
+            time.sleep(1.0)
+
+
+def _checkpoints(output: Path) -> list[tuple[int, Path]]:
+    pattern = re.compile(re.escape(output.stem) + r"_(\d+)_steps\.pt")
+    directory = output.parent / (output.stem + "-checkpoints")
+    found = [(pattern.fullmatch(path.name), path) for path in directory.glob("*.pt")]
+    return sorted((int(match[1]), path) for match, path in found if match)
 
 
 def _resolve_device(torch: Any, requested: str) -> Any:
@@ -284,7 +316,10 @@ def _save_policy(
     temporary_path.replace(path)
 
 
-def _load_policy(torch: Any, path: Path, *, device: Any, expected_observation_size: int | None = None) -> Any:
+def _load_policy(
+    torch: Any, path: Path, *, device: Any, expected_observation_size: int | None = None, optimizer: Any = None
+) -> Any:
+    """Load a policy for use, or, given an optimizer to fill, together with the state to train it further."""
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     size = int(checkpoint["observation_size"])
     if expected_observation_size is not None and size != expected_observation_size:
@@ -299,6 +334,10 @@ def _load_policy(torch: Any, path: Path, *, device: Any, expected_observation_si
     )
     policy.load_state_dict(checkpoint["model_state_dict"])
     policy.to(device)
+    if optimizer is not None:
+        optimizer = optimizer(policy.parameters())
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        return policy, optimizer, int(checkpoint["step"])
     policy.eval()
     return policy
 
@@ -311,6 +350,7 @@ def _evaluate(
     seed: int,
     bridge_timeout_seconds: float,
     bridge_poll_interval_seconds: float = 0.005,
+    **environment_options: Any,
 ) -> dict[str, Any]:
     if episodes <= 0:
         raise ValueError("episodes must be positive")
@@ -319,7 +359,9 @@ def _evaluate(
         bridge_directory,
         bridge_timeout_seconds=bridge_timeout_seconds,
         bridge_poll_interval_seconds=bridge_poll_interval_seconds,
+        **environment_options,
     )
+    crashes = 0
     returns: list[float] = []
     lengths: list[int] = []
     successes: list[bool] = []
@@ -340,6 +382,7 @@ def _evaluate(
                     returns.append(total_reward)
                     lengths.append(length)
                     successes.append(bool(info["is_success"]))
+                    crashes += bool(info.get("crashed", False))
                     break
     finally:
         environment.close()
@@ -353,6 +396,7 @@ def _evaluate(
         "mean_episode_length": sum(lengths) / len(lengths),
         "successes": sum(successes),
         "success_rate": sum(successes) / len(successes),
+        "crashes": crashes,
         "scenario_seeds": scenario_seeds,
         "episode_returns": returns,
         "episode_lengths": lengths,
@@ -370,6 +414,7 @@ def _evaluate_random(
     seed: int,
     bridge_timeout_seconds: float,
     bridge_poll_interval_seconds: float = 0.005,
+    **environment_options: Any,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -380,7 +425,9 @@ def _evaluate_random(
         bridge_directory,
         bridge_timeout_seconds=bridge_timeout_seconds,
         bridge_poll_interval_seconds=bridge_poll_interval_seconds,
+        **environment_options,
     )
+    crashes = 0
     action_rng = np.random.default_rng(seed)
     returns: list[float] = []
     lengths: list[int] = []
@@ -404,6 +451,7 @@ def _evaluate_random(
                     returns.append(total_reward)
                     lengths.append(length)
                     successes.append(bool(info["is_success"]))
+                    crashes += bool(info.get("crashed", False))
                     break
     finally:
         environment.close()
@@ -417,6 +465,7 @@ def _evaluate_random(
         "mean_episode_length": sum(lengths) / len(lengths),
         "successes": sum(successes),
         "success_rate": sum(successes) / len(successes),
+        "crashes": crashes,
         "scenario_seeds": evaluation_seeds,
         "episode_returns": returns,
         "episode_lengths": lengths,
@@ -465,6 +514,7 @@ def _compare_with_random(
     seed: int,
     bridge_timeout_seconds: float,
     bridge_poll_interval_seconds: float,
+    **environment_options: Any,
 ) -> dict[str, Any]:
     random_baseline = _evaluate_random(
         bridge_directory,
@@ -472,6 +522,7 @@ def _compare_with_random(
         seed=seed,
         bridge_timeout_seconds=bridge_timeout_seconds,
         bridge_poll_interval_seconds=bridge_poll_interval_seconds,
+        **environment_options,
     )
     comparison = {
         "mean_return_delta": metrics["mean_return"] - random_baseline["mean_return"],
@@ -483,23 +534,35 @@ def _compare_with_random(
     return comparison
 
 
+def _protect_earlier_run(output: Path, *, resume: bool) -> None:
+    """Stop before anything is started if this command would replace an earlier run's results."""
+    checkpoints = _checkpoints(output)
+    if resume:
+        if not checkpoints and output.with_suffix(".pt").exists():
+            raise SystemExit(f"{output} is a finished run without checkpoints, so it cannot be continued. "
+                             "Choose another --output")
+    elif checkpoints or output.with_suffix(".pt").exists() or output.with_suffix(".monitor.csv").exists():
+        raise SystemExit(f"{output} already holds a training run. Add --resume to continue it, or choose another --output")
+
+
 def _train(args: argparse.Namespace) -> None:
     import numpy as np
 
     torch = _load_torch()
-    Environment = _load_environment()
     device = _resolve_device(torch, args.device)
     if device.type == "cpu":
         torch.set_num_threads(1)
-    torch.manual_seed(args.seed)
-    if device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
-    random_generator = np.random.default_rng(args.seed)
 
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     model_path = output.with_suffix(".pt")
+    best_path = output.parent / f"{output.stem}-best.pt"
     monitor_path = output.with_suffix(".monitor.csv")
+    checkpoints = _checkpoints(output)
+    _protect_earlier_run(output, resume=args.resume)
+    if args.resume and not checkpoints:
+        print(f"No checkpoint of {output.stem} yet; starting from the beginning", flush=True)
+
     summary_writer = None
     if args.tensorboard_log:
         try:
@@ -511,55 +574,73 @@ def _train(args: argparse.Namespace) -> None:
             ) from exc
         summary_writer = SummaryWriter(str(args.tensorboard_log))
 
-    environment = Environment(
-        args.bridge_directory,
-        bridge_timeout_seconds=args.bridge_timeout,
-        bridge_poll_interval_seconds=args.bridge_poll_interval,
-    )
-
+    environment = _make_environment(args)
     observation_size = int(environment.observation_space.shape[0])
     action_size = int(environment.action_space.shape[0])
-    policy = _build_policy(
-        observation_size,
-        action_size,
-        orthogonal_init=args.orthogonal_init,
-    ).to(device)
-    optimizer = torch.optim.Adam(policy.parameters(), lr=args.learning_rate)
+
+    def make_optimizer(parameters: Any) -> Any:
+        return torch.optim.Adam(parameters, lr=args.learning_rate)
+
+    first_step = 0
+    training_scenario_seeds: list[int] = []
+    if checkpoints:
+        policy, optimizer, first_step = _load_policy(
+            torch, checkpoints[-1][1], device=device, expected_observation_size=observation_size,
+            optimizer=make_optimizer,
+        )
+        if monitor_path.exists():
+            training_scenario_seeds = _read_training_scenario_seeds(monitor_path)
+        print(f"Resuming from {checkpoints[-1][1].name}", flush=True)
+    # A resumed run must not replay the scenarios and noise it started with.
+    run_seed = (args.seed + first_step) % 2_147_483_647
+    torch.manual_seed(run_seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(run_seed)
+    random_generator = np.random.default_rng(run_seed)
+    if not checkpoints:
+        policy = _build_policy(observation_size, action_size, orthogonal_init=args.orthogonal_init).to(device)
+        optimizer = make_optimizer(policy.parameters())
+
     checkpoint_directory = output.parent / (output.stem + "-checkpoints")
     checkpoint_directory.mkdir(parents=True, exist_ok=True)
-    monitor_file = monitor_path.open("w", encoding="utf-8", newline="")
-    monitor_file.write('#{"env_id":"UnrealDroneEnv"}\n')
-    monitor = csv.DictWriter(
-        monitor_file,
-        fieldnames=("r", "l", "t", "is_success", "scenario_seed"),
-    )
-    monitor.writeheader()
-    monitor_file.flush()
 
-    training_scenario_seeds: list[int] = []
+    def save(path: Path, step: int) -> None:
+        _save_policy(
+            torch, path, policy, optimizer, step=step, observation_size=observation_size,
+            action_size=action_size, orthogonal_init=args.orthogonal_init,
+        )
+
+    def new_rollout() -> dict[str, list[Any]]:
+        return {key: [] for key in ("observations", "raw_actions", "log_probabilities", "values", "rewards",
+                                    "next_values", "terminated", "done")}
+
+    continues_monitor = first_step > 0 and monitor_path.exists()
+    monitor_file = monitor_path.open("a" if continues_monitor else "w", encoding="utf-8", newline="")
+    monitor = csv.DictWriter(monitor_file, fieldnames=("r", "l", "t", "is_success", "scenario_seed"))
+    if not continues_monitor:
+        monitor_file.write('#{"env_id":"UnrealDroneEnv"}\n')
+        monitor.writeheader()
+        monitor_file.flush()
+
     completed_episode_returns: list[float] = []
     completed_episode_successes: list[bool] = []
-    rollout: dict[str, list[Any]] = {
-        "observations": [],
-        "raw_actions": [],
-        "log_probabilities": [],
-        "values": [],
-        "rewards": [],
-        "next_values": [],
-        "terminated": [],
-        "done": [],
-    }
+    recent: deque[tuple[float, bool, bool]] = deque(maxlen=100)
+    best_success = -1.0
+    rollout = new_rollout()
     update_count = 0
-    checkpoint_steps = 0
+    checkpoint_steps = first_step
+    interruptions = 0
+    timestep = first_step
+    stopped = False
+    training_started = time.monotonic()
 
     try:
-        observation, reset_info = environment.reset(seed=args.seed)
+        observation, reset_info = _reset_with_retry(environment, seed=run_seed)
         episode_seed = int(reset_info["scenario_seed"])
         episode_return = 0.0
         episode_length = 0
-        episode_started = time.monotonic()
-        training_started = episode_started
-        for timestep in range(1, args.timesteps + 1):
+        episode_started = training_started = time.monotonic()
+        while timestep < args.timesteps:
             observation_tensor = torch.as_tensor(
                 observation,
                 dtype=torch.float32,
@@ -570,7 +651,20 @@ def _train(args: argparse.Namespace) -> None:
                     observation_tensor
                 )
             action = actions[0].cpu().numpy()
-            next_observation, reward, terminated, truncated, info = environment.step(action)
+            try:
+                next_observation, reward, terminated, truncated, info = environment.step(action)
+            except OSError as exc:
+                # A sleeping laptop or a long stall costs this episode, not the whole run.
+                interruptions += 1
+                print(f"Episode dropped at step {timestep}: {exc}", flush=True)
+                if rollout["done"]:
+                    rollout["done"][-1] = True
+                observation, reset_info = _reset_with_retry(environment)
+                episode_seed = int(reset_info["scenario_seed"])
+                episode_return, episode_length = 0.0, 0
+                episode_started = time.monotonic()
+                continue
+            timestep += 1
             done = terminated or truncated
             next_observation_tensor = torch.as_tensor(
                 next_observation,
@@ -599,6 +693,7 @@ def _train(args: argparse.Namespace) -> None:
                 completed_episode_returns.append(episode_return)
                 episode_success = bool(info.get("is_success", False))
                 completed_episode_successes.append(episode_success)
+                recent.append((episode_return, episode_success, bool(info.get("crashed", False))))
                 training_scenario_seeds.append(episode_seed)
                 monitor.writerow(
                     {
@@ -610,7 +705,7 @@ def _train(args: argparse.Namespace) -> None:
                     }
                 )
                 monitor_file.flush()
-                observation, reset_info = environment.reset()
+                observation, reset_info = _reset_with_retry(environment)
                 episode_seed = int(reset_info["scenario_seed"])
                 episode_return = 0.0
                 episode_length = 0
@@ -634,48 +729,51 @@ def _train(args: argparse.Namespace) -> None:
                     random_generator=random_generator,
                 )
                 update_count += 1
-                rollout = {key: [] for key in rollout}
+                rollout = new_rollout()
+                success = sum(item[1] for item in recent) / len(recent) if recent else 0.0
+                if len(recent) == recent.maxlen and success > best_success:
+                    best_success = success
+                    save(best_path, timestep)
                 if summary_writer is not None:
                     for name, value in update_metrics.items():
                         summary_writer.add_scalar(f"train/{name}", value, timestep)
+                    summary_writer.add_scalar("episodes/recent_success_rate", success, timestep)
                 if update_count % args.log_interval == 0 or timestep == args.timesteps:
+                    rate = (timestep - first_step) / max(time.monotonic() - training_started, 1e-6)
+                    crashed = sum(item[2] for item in recent) / len(recent) if recent else 0.0
+                    mean_return = sum(item[0] for item in recent) / len(recent) if recent else 0.0
                     print(
-                        f"timesteps={timestep} updates={update_count} "
-                        f"policy_loss={update_metrics['policy_loss']:.5f} "
-                        f"value_loss={update_metrics['value_loss']:.5f} "
-                        f"approx_kl={update_metrics['approx_kl']:.5f} "
-                        f"completed_episodes={len(completed_episode_returns)}",
+                        f"timesteps={timestep}/{args.timesteps} episodes={len(completed_episode_returns)} "
+                        f"last {len(recent)}: success={success:.0%} crashed={crashed:.0%} return={mean_return:.2f} | "
+                        f"value_loss={update_metrics['value_loss']:.4f} approx_kl={update_metrics['approx_kl']:.4f} | "
+                        f"{rate:.0f} steps/s, {(args.timesteps - timestep) / rate / 60:.0f} min left",
                         flush=True,
                     )
 
             if timestep % args.checkpoint_every == 0:
                 checkpoint_steps = timestep
-                _save_policy(
-                    torch,
-                    checkpoint_directory / f"{output.stem}_{timestep}_steps.pt",
-                    policy,
-                    optimizer,
-                    step=timestep,
-                    observation_size=observation_size,
-                    action_size=action_size,
-                    orthogonal_init=args.orthogonal_init,
-                )
-
-        _save_policy(
-            torch,
-            model_path,
-            policy,
-            optimizer,
-            step=args.timesteps,
-            observation_size=observation_size,
-            action_size=action_size,
-            orthogonal_init=args.orthogonal_init,
-        )
+                save(checkpoint_directory / f"{output.stem}_{timestep}_steps.pt", timestep)
+        save(model_path, timestep)
+    except KeyboardInterrupt:
+        stopped = True
+    except RuntimeError:
+        # Whatever ended the run, keep what it learned.
+        if timestep > first_step:
+            save(checkpoint_directory / f"{output.stem}_{timestep}_steps.pt", timestep)
+        raise
     finally:
-        environment.close()
+        try:
+            environment.close()
+        except (OSError, ValueError, RuntimeError):
+            pass  # The simulation may already be gone.
         monitor_file.close()
         if summary_writer is not None:
             summary_writer.close()
+    if stopped:
+        if timestep > first_step:
+            save(checkpoint_directory / f"{output.stem}_{timestep}_steps.pt", timestep)
+        print(f"Stopped at step {timestep}. Run the same command with --resume to continue.", flush=True)
+        return
 
     training_elapsed = time.monotonic() - training_started
     _reject_seed_overlap(
@@ -683,6 +781,7 @@ def _train(args: argparse.Namespace) -> None:
         _evaluation_scenario_seeds(args.eval_seed, args.eval_episodes),
     )
     model = _load_policy(torch, model_path, device=device)
+    options = {} if args.bridge_port is None else {"bridge_port": args.bridge_port}
     metrics = _evaluate(
         model,
         args.bridge_directory,
@@ -690,6 +789,7 @@ def _train(args: argparse.Namespace) -> None:
         seed=args.eval_seed,
         bridge_timeout_seconds=args.bridge_timeout,
         bridge_poll_interval_seconds=args.bridge_poll_interval,
+        **options,
     )
     _reject_seed_overlap(training_scenario_seeds, metrics["scenario_seeds"])
     trained_vs_random = _compare_with_random(
@@ -699,9 +799,14 @@ def _train(args: argparse.Namespace) -> None:
         seed=args.eval_seed,
         bridge_timeout_seconds=args.bridge_timeout,
         bridge_poll_interval_seconds=args.bridge_poll_interval,
+        **options,
     )
     metrics["trained_vs_random"] = trained_vs_random
     metrics["training_scenario_seeds"] = training_scenario_seeds
+    metrics["best_model_path"] = str(best_path) if best_path.exists() else None
+    metrics["best_recent_success_rate"] = best_success if best_success >= 0 else None
+    metrics["interruptions"] = interruptions
+    metrics["resumed_from_step"] = first_step
     metrics["training_monitor_path"] = str(monitor_path)
     metrics["model_path"] = str(model_path)
     metrics["training_timesteps"] = args.timesteps
@@ -748,6 +853,7 @@ def _evaluate_saved(args: argparse.Namespace) -> None:
         torch.set_num_threads(1)
     from aerosentinel.autonomy.rl_env import OBSERVATION_SIZE
 
+    options = {} if args.bridge_port is None else {"bridge_port": args.bridge_port}
     model = _load_policy(torch, args.model, device=device, expected_observation_size=OBSERVATION_SIZE)
     metrics = _evaluate(
         model,
@@ -756,6 +862,7 @@ def _evaluate_saved(args: argparse.Namespace) -> None:
         seed=args.seed,
         bridge_timeout_seconds=args.bridge_timeout,
         bridge_poll_interval_seconds=args.bridge_poll_interval,
+        **options,
     )
     _compare_with_random(
         metrics,
@@ -764,6 +871,7 @@ def _evaluate_saved(args: argparse.Namespace) -> None:
         seed=args.seed,
         bridge_timeout_seconds=args.bridge_timeout,
         bridge_poll_interval_seconds=args.bridge_poll_interval,
+        **options,
     )
     metrics["model_path"] = str(args.model.resolve())
     metrics["scenario"] = "Unreal simulation; not real-flight validated"
@@ -808,6 +916,14 @@ def _nonnegative_float(value: str) -> float:
     return parsed
 
 
+def _add_simulation_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--launch", action="store_true",
+                        help="start a headless Unreal simulation for this command and stop it afterwards")
+    parser.add_argument("--engine", type=Path, help="UE 5.8 folder, if --launch does not find it")
+    parser.add_argument("--bridge-port", type=_positive_int,
+                        help="use the socket of a simulation started with -AeroBridgePort")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Simulation-only PyTorch PPO training/evaluation for Unreal."
@@ -828,7 +944,8 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--rollout-steps", type=_positive_int, default=2048)
     train.add_argument("--batch-size", type=_positive_int, default=256)
     train.add_argument("--epochs", type=_positive_int, default=10)
-    train.add_argument("--checkpoint-every", type=_positive_int, default=100_000)
+    train.add_argument("--checkpoint-every", type=_positive_int, default=20_000)
+    train.add_argument("--resume", action="store_true", help="continue from the newest checkpoint of --output")
     train.add_argument("--learning-rate", type=_positive_float, default=3e-4)
     train.add_argument("--gamma", type=_unit_interval, default=0.99)
     train.add_argument("--gae-lambda", type=_unit_interval, default=0.95)
@@ -844,6 +961,7 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--bridge-timeout", type=_positive_float, default=5.0)
     train.add_argument("--bridge-poll-interval", type=_positive_float, default=0.005)
     train.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
+    _add_simulation_arguments(train)
     train.set_defaults(handler=_train)
 
     evaluate = commands.add_parser("evaluate", help="evaluate an existing PyTorch checkpoint")
@@ -859,6 +977,7 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--bridge-poll-interval", type=_positive_float, default=0.005)
     evaluate.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     evaluate.add_argument("--metrics", type=Path)
+    _add_simulation_arguments(evaluate)
     evaluate.set_defaults(handler=_evaluate_saved)
     return parser
 
@@ -870,7 +989,16 @@ def main() -> None:
             raise SystemExit("--rollout-steps must be at least 2")
         if args.batch_size > args.rollout_steps or args.rollout_steps % args.batch_size:
             raise SystemExit("--batch-size must divide --rollout-steps and not exceed it")
-    args.handler(args)
+        _protect_earlier_run(args.output.resolve(), resume=args.resume)
+    simulation: Any = nullcontext()
+    if args.launch:
+        from aerosentinel.autonomy.unreal_launch import running_simulation
+
+        simulation = running_simulation(engine=args.engine)
+    with simulation as running:
+        if running is not None:
+            args.bridge_directory, args.bridge_port = running.bridge_directory, running.port
+        args.handler(args)
 
 
 if __name__ == "__main__":

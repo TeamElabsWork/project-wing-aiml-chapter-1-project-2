@@ -8,7 +8,9 @@
 #include "GameFramework/Actor.h"
 #include "HAL/FileManager.h"
 #include "Async/Async.h"
+#include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "Math/RandomStream.h"
 #include "Serialization/JsonSerializer.h"
@@ -86,6 +88,12 @@ namespace
 
 namespace AeroRecord
 {
+	bool IsRecording()
+	{
+		static const bool bRecording = !FParse::Param(FCommandLine::Get(), TEXT("AeroNoRecords"));
+		return bRecording;
+	}
+
 	bool ResolveRegion(const UWorld* World, const FVector& WorldLocation, FString& OutRegionId, FString& OutRegionName)
 	{
 		OutRegionId = TEXT("None");
@@ -399,6 +407,7 @@ namespace AeroRecord
 
 	FString SaveRecord(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName)
 	{
+		if (!IsRecording()) return FString();
 		FString Serialized;
 		if (!SerializeRecord(Record, Serialized))
 		{
@@ -410,6 +419,7 @@ namespace AeroRecord
 
 	void SaveRecordAsync(const TSharedRef<FJsonObject>& Record, const FString& Directory, const FString& BaseFileName)
 	{
+		if (!IsRecording()) return;
 		FString Serialized;
 		if (!SerializeRecord(Record, Serialized))
 		{

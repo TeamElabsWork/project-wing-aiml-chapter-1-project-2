@@ -3,9 +3,9 @@
 #include "Disaster/AeroFireActor.h"
 
 #include "Components/PointLightComponent.h"
-#include "Components/StaticMeshComponent.h"
-#include "Engine/StaticMesh.h"
-#include "UObject/ConstructorHelpers.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Disaster/AeroHazardVisuals.h"
+#include "World/AeroLivingWorldSubsystem.h"
 
 AAeroFireActor::AAeroFireActor()
 {
@@ -20,33 +20,6 @@ AAeroFireActor::AAeroFireActor()
 	InitialRadiusCm = 800.0f;
 	MaxRadiusCm = 15000.0f;
 
-	FireCore = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("FireCore"));
-	FireCore->SetupAttachment(SceneRoot);
-	FireCore->SetMobility(EComponentMobility::Movable);
-	FireCore->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	FireCore->SetGenerateOverlapEvents(false);
-	FireCore->SetVisibility(false);
-
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> SphereFinder(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
-	if (SphereFinder.Succeeded())
-	{
-		FireCore->SetStaticMesh(SphereFinder.Object);
-	}
-
-	SmokeColumn = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("SmokeColumn"));
-	SmokeColumn->SetupAttachment(SceneRoot);
-	SmokeColumn->SetMobility(EComponentMobility::Movable);
-	SmokeColumn->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	SmokeColumn->SetGenerateOverlapEvents(false);
-	SmokeColumn->SetCastShadow(false);
-	SmokeColumn->SetVisibility(false);
-
-	static ConstructorHelpers::FObjectFinder<UStaticMesh> CylinderFinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
-	if (CylinderFinder.Succeeded())
-	{
-		SmokeColumn->SetStaticMesh(CylinderFinder.Object);
-	}
-
 	FireLight = CreateDefaultSubobject<UPointLightComponent>(TEXT("FireLight"));
 	FireLight->SetupAttachment(SceneRoot);
 	FireLight->SetMobility(EComponentMobility::Movable);
@@ -55,62 +28,95 @@ AAeroFireActor::AAeroFireActor()
 	FireLight->SetVisibility(false);
 }
 
-void AAeroFireActor::ApplyDisasterState()
+void AAeroFireActor::ChangeWorld(bool bActive)
 {
-	const bool bVisible = Severity > KINDA_SMALL_NUMBER;
+	if (!bActive && !bGroundBurnt) return;
+	bGroundBurnt = bActive;
+	// Ground and trees behind the front are charred by the materials themselves.
+	AeroHazard::SetSurfaceValue(GetWorld(), TEXT("Burn"), FLinearColor(Origin.X, Origin.Y, AffectedRadiusCm * 0.93f, bActive ? GetTraceStrength() : 0.0f));
+}
 
-	if (FireCore)
+void AAeroFireActor::DrawHazard()
+{
+	if (!Flames)
 	{
-		FireCore->SetVisibility(bVisible);
-	}
-	if (SmokeColumn)
-	{
-		SmokeColumn->SetVisibility(bVisible);
-	}
-	if (FireLight)
-	{
-		FireLight->SetVisibility(bVisible);
-	}
-
-	if (!bVisible)
-	{
-		if (FireLight)
+		Flames = AeroHazard::AddPieces(*this, TEXT("/Engine/BasicShapes/Sphere.Sphere"), AeroHazard::ELook::Flame);
+		Smoke = AeroHazard::AddPieces(*this, TEXT("/Engine/BasicShapes/Sphere.Sphere"), AeroHazard::ELook::Puff);
+		FRandomStream Random(GetTypeHash(FIntVector(Origin)));
+		if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>())
 		{
-			FireLight->SetIntensity(0.0f);
+			for (const FAeroTree& Tree : Living->GetTrees())
+			{
+				if (FVector::DistSquared2D(Tree.Location, Origin) < FMath::Square(MaxRadiusCm)) Fuel.Add(Tree.Location);
+			}
 		}
-		return;
+		for (int32 Index = 0; Index < 260; ++Index)
+		{
+			const double Angle = Random.FRandRange(0.0f, UE_TWO_PI), Distance = MaxRadiusCm * FMath::Pow(Random.FRand(), 0.8f);
+			Fuel.Add(AeroHazard::OnGround(*GetWorld(), Origin + Distance * FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0.0)));
+		}
+		Fuel.Sort([this](const FVector& A, const FVector& B) { return FVector::DistSquared2D(A, Origin) < FVector::DistSquared2D(B, Origin); });
 	}
 
-	const float FootprintRadiusCm = FMath::Max(AffectedRadiusCm, 100.0f);
-
-	// The engine sphere is 100 cm across, so a radius of R maps to a scale of R / 50.
-	if (FireCore)
+	const double Now = ElapsedSimSeconds;
+	const float Radius = FMath::Max(AffectedRadiusCm, 200.0f);
+	const FVector Wind = GetWindVelocity();
+	const FVector Lean = (FVector::UpVector + Wind / 1400.0).GetSafeNormal();
+	const int32 Burning = Algo::LowerBoundBy(Fuel, FMath::Square(static_cast<double>(Radius)), [this](const FVector& P) { return FVector::DistSquared2D(P, Origin); });
+	constexpr int32 MaxFlames = 420;
+	TArray<AeroHazard::FPiece> Pieces;
+	Pieces.SetNum(MaxFlames);
+	for (AeroHazard::FPiece& Piece : Pieces) Piece.Transform = FTransform(FQuat::Identity, Origin, FVector(0.001));
+	// The newest fuel first: that is the burning front.
+	for (int32 Slot = 0; Slot < FMath::Min(Burning, MaxFlames / 2); ++Slot)
 	{
-		const float CoreRadiusCm = FMath::Max(100.0f, FootprintRadiusCm * 0.08f);
-		const float CoreScale = CoreRadiusCm / 50.0f;
-		FireCore->SetWorldScale3D(FVector(CoreScale, CoreScale, CoreScale));
-		FireCore->SetWorldLocation(Origin + FVector(0.0f, 0.0f, CoreRadiusCm * 0.6f));
+		const int32 Index = Burning - 1 - Slot;
+		const FVector& Place = Fuel[Index];
+		FRandomStream Random(Index * 31 + 7);
+		const float Behind = (Radius - FVector::Dist2D(Place, Origin)) / (0.3f * Radius + 900.0f);
+		const float Strength = Severity * (Behind < 1.0f ? FMath::Min(Behind * 6.0f + 0.2f, 1.0f) * (1.0f - 0.6f * Behind) : Random.FRand() < 0.35f ? 0.3f : 0.0f);
+		if (Strength < 0.03f) continue;
+		for (int32 Tongue = 0; Tongue < 2; ++Tongue)
+		{
+			const float Offset = Random.FRandRange(0.0f, 100.0f);
+			const float Flicker = 0.8f + 0.2f * FMath::Sin(Now * Random.FRandRange(6.0f, 11.0f) + Offset);
+			const float Height = Random.FRandRange(1100.0f, 2500.0f) * (0.35f + 0.65f * Strength) * Flicker;
+			const float Width = Random.FRandRange(380.0f, 650.0f) * (0.5f + 0.5f * Strength);
+			const FVector Foot = Place + FVector(Random.FRandRange(-180.f, 180.f), Random.FRandRange(-180.f, 180.f), 0.0);
+			AeroHazard::FPiece& Piece = Pieces[Slot * 2 + Tongue];
+			Piece.Transform = FTransform(FQuat::FindBetweenNormals(FVector::UpVector, Lean), Foot + Lean * Height * 0.42f, FVector(Width, Width, Height) / 100.0);
+			Piece.Colour = FLinearColor(Offset / 100.0f, 0.0f, 0.0f, Strength);
+		}
 	}
+	AeroHazard::SetPieces(Flames, Pieces);
 
-	if (SmokeColumn)
+	AeroHazard::FPuffs Puffs;
+	Puffs.Count = 110;
+	Puffs.Seed = GetTypeHash(FIntVector(Origin));
+	Puffs.LifeSeconds = 22.0f;
+	Puffs.RiseCmPerSec = 260.0f;
+	Puffs.Drift = Wind * 0.9;
+	Puffs.SizeFromCm = 450.0f + 0.03f * Radius;
+	Puffs.SizeToCm = 2600.0f + 0.10f * Radius;
+	Puffs.From = FLinearColor(0.025f, 0.022f, 0.020f);
+	Puffs.To = FLinearColor(0.150f, 0.145f, 0.140f);
+	Puffs.Opacity = 0.75f * FMath::Clamp(0.25f + Severity, 0.0f, 1.0f) * GetTraceStrength();
+	AeroHazard::SetPuffs(Smoke, Puffs, Now, [this, Burning](FRandomStream& Random)
 	{
-		const float ColumnRadiusCm = FMath::Max(150.0f, FootprintRadiusCm * 0.25f);
-		const float ColumnHeightCm = 400.0f + 2600.0f * Severity;
-
-		// The engine cylinder is 100 cm across and 100 cm tall.
-		SmokeColumn->SetWorldScale3D(FVector(
-			ColumnRadiusCm / 50.0f,
-			ColumnRadiusCm / 50.0f,
-			ColumnHeightCm / 100.0f));
-		SmokeColumn->SetWorldLocation(Origin + FVector(0.0f, 0.0f, ColumnHeightCm * 0.5f));
-	}
+		// Mostly from the front, some from what still smoulders behind it.
+		const int32 Index = FMath::Max(Burning - 1 - FMath::FloorToInt32(Burning * FMath::Square(Random.FRand())), 0);
+		return Fuel.IsEmpty() ? Origin : Fuel[FMath::Min(Index, Fuel.Num() - 1)] + FVector(0, 0, 500);
+	});
 
 	if (FireLight)
 	{
 		// Flicker is a function of simulation time, so a replayed episode is bit-identical.
-		const float Flicker = 0.85f + 0.15f * FMath::Sin(static_cast<float>(ElapsedSimSeconds) * 11.0f);
-		FireLight->SetIntensity(PeakLightIntensityLumens * Severity * Flicker);
-		FireLight->SetAttenuationRadius(FMath::Max(FootprintRadiusCm * 2.0f, 200.0f));
+		const float Flicker = 0.85f + 0.15f * FMath::Sin(static_cast<float>(Now) * 11.0f);
+		FireLight->SetVisibility(true);
+		FireLight->SetLightColor(FLinearColor(1.0f, 0.42f, 0.12f));
+		FireLight->SetWorldLocation(Origin + FVector(0, 0, 1200));
+		FireLight->SetIntensity(PeakLightIntensityLumens * 40.0f * Severity * Flicker);
+		FireLight->SetAttenuationRadius(Radius * 1.5f + 1500.0f);
 	}
 }
 

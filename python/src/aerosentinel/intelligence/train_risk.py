@@ -277,7 +277,8 @@ def train_from_unreal(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True, help="Unreal Simulation/Datasets directory")
-    parser.add_argument("--output", default="models/aerosentinel-risk.pt", help="checkpoint output path")
+    parser.add_argument("--model", choices=("lstm", "xgboost"), default="lstm")
+    parser.add_argument("--output", help="default: models/aerosentinel-risk.pt, or .json for xgboost")
     parser.add_argument("--window-steps", type=int, default=12)
     parser.add_argument("--horizon-seconds", type=float, default=300.0)
     parser.add_argument("--max-gap-seconds", type=float, default=30.0)
@@ -293,22 +294,30 @@ def main() -> None:
     parser.add_argument("--device", default="auto", help="auto, cpu, or a PyTorch device such as cuda")
     parser.add_argument("--torch-threads", type=int, default=1, help="CPU intra-op threads for stable LSTM training")
     args = parser.parse_args()
+    shared = {
+        "data": args.data,
+        "output": args.output or f"models/aerosentinel-risk.{'pt' if args.model == 'lstm' else 'json'}",
+        "window_steps": args.window_steps,
+        "horizon_seconds": args.horizon_seconds,
+        "max_gap_seconds": args.max_gap_seconds,
+        "max_staleness_seconds": args.max_staleness_seconds,
+        "hazards": tuple(args.hazards),
+        "validation_fraction": args.validation_fraction,
+        "seed": args.seed,
+    }
     try:
+        if args.model == "xgboost":
+            from aerosentinel.intelligence.risk_xgboost import train_xgboost_from_unreal
+
+            print(json.dumps(train_xgboost_from_unreal(**shared), indent=2))
+            return
         result = train_from_unreal(
-            data=args.data,
-            output=args.output,
-            window_steps=args.window_steps,
-            horizon_seconds=args.horizon_seconds,
-            max_gap_seconds=args.max_gap_seconds,
-            max_staleness_seconds=args.max_staleness_seconds,
-            hazards=tuple(args.hazards),
-            validation_fraction=args.validation_fraction,
+            **shared,
             epochs=args.epochs,
             batch_size=args.batch_size,
             hidden_size=args.hidden_size,
             layers=args.layers,
             learning_rate=args.learning_rate,
-            seed=args.seed,
             device=args.device,
             torch_threads=args.torch_threads,
         )

@@ -12,6 +12,10 @@ file-based bridge under `Simulation/AgentBridge/`. Python's `UnrealAgentBridge` 
 advances simulation time, returns the resulting observation and reward, and expires external
 control if renewals stop, handing the drone back to its return mission.
 
+For training, the same messages can also travel over a loopback socket, one JSON object per line
+(`-AeroBridgePort`, `UnrealAgentBridge(port=...)`). It is off unless requested, listens on 127.0.0.1 only,
+and removes the file exchange that took most of each step.
+
 The existing TCP `UnrealDrone` remains a separate optional boundary; it requires a matching server
 before it can control Unreal. This decision does not select ROS 2 or PX4, provide a flight-control
 stack, or establish real-flight safety. Those choices remain deferred until the flight stack and

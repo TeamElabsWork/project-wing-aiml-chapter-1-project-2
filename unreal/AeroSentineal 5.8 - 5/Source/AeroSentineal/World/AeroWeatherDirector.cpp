@@ -2,7 +2,11 @@
 
 #include "World/AeroWeatherDirector.h"
 #include "World/AeroHighlandLandscape.h"
+#include "Disaster/AeroHazardVisuals.h"
+#include "World/AeroLivingWorldSubsystem.h"
+#include "World/AeroStormAudio.h"
 
+#include "Components/AudioComponent.h"
 #include "Components/DecalComponent.h"
 #include "Components/DirectionalLightComponent.h"
 #include "Components/ExponentialHeightFogComponent.h"
@@ -17,12 +21,16 @@
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "Camera/PlayerCameraManager.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "NiagaraComponent.h"
+#include "ProceduralMeshComponent.h"
 #include "NiagaraFunctionLibrary.h"
 #include "NiagaraSystem.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialParameterCollectionInstance.h"
 #include "UObject/ConstructorHelpers.h"
 
 namespace
@@ -171,7 +179,12 @@ void AAeroWeatherDirector::BeginPlay()
 	{
 		RainImpactMaterial = RainImpacts->CreateDynamicMaterialInstance();
 	}
+	if (SunLight) AuthoredSun = SunLight->GetActorRotation();
 	SetWeatherPreset(InitialPreset, 0.0f);
+	SurfaceParameters = LoadObject<UMaterialParameterCollection>(nullptr, TEXT("/Game/AeroSentinel/Disaster/MPC_AeroSurface.MPC_AeroSurface"));
+	Ambience = MakeShared<FAeroStormAudio, ESPMode::ThreadSafe>();
+	AmbienceComponent = Ambience->Start(*this);
+	if (const auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>(); Living && Living->IsRunning()) FollowLivingWorld();
 	UpdateWeatherFX(0.0f);
 	LastCycleSeconds = 0.0;
 }
@@ -227,6 +240,7 @@ void AAeroWeatherDirector::SetWeatherPreset(EAeroWeatherPreset NewPreset, float 
 {
 	// A preset is a whole atmosphere, so choosing one takes the pen back from the manual setters.
 	bManualWeatherActive = false;
+	bFollowLivingWorld = false;
 
 	FAeroWeatherState Target;
 	if (!FindPreset(NewPreset, Target))
@@ -264,22 +278,6 @@ void AAeroWeatherDirector::SetWeatherPreset(EAeroWeatherPreset NewPreset, float 
 		*WeatherPresetToString(NewPreset), Seconds);
 }
 
-FAeroWeatherState AAeroWeatherDirector::BlendStates(const FAeroWeatherState& A, const FAeroWeatherState& B, float Alpha)
-{
-	FAeroWeatherState Out;
-	Out.SunIntensity = FMath::Lerp(A.SunIntensity, B.SunIntensity, Alpha);
-	Out.SkyLightIntensity = FMath::Lerp(A.SkyLightIntensity, B.SkyLightIntensity, Alpha);
-	Out.FogDensity = FMath::Lerp(A.FogDensity, B.FogDensity, Alpha);
-	Out.FogHeightFalloff = FMath::Lerp(A.FogHeightFalloff, B.FogHeightFalloff, Alpha);
-	Out.FogColor = FMath::Lerp(A.FogColor, B.FogColor, Alpha);
-	Out.CloudCoverage = FMath::Lerp(A.CloudCoverage, B.CloudCoverage, Alpha);
-	Out.PrecipitationMmPerHour = FMath::Lerp(A.PrecipitationMmPerHour, B.PrecipitationMmPerHour, Alpha);
-	Out.WindSpeedMps = FMath::Lerp(A.WindSpeedMps, B.WindSpeedMps, Alpha);
-	Out.AirTemperatureC = FMath::Lerp(A.AirTemperatureC, B.AirTemperatureC, Alpha);
-	Out.VisibilityMeters = FMath::Lerp(A.VisibilityMeters, B.VisibilityMeters, Alpha);
-	return Out;
-}
-
 void AAeroWeatherDirector::ApplyCurrentState()
 {
 	if (SunLight != nullptr)
@@ -288,7 +286,7 @@ void AAeroWeatherDirector::ApplyCurrentState()
 		{
 			// A strike is a short additive spike on top of whatever the preset asks for, so the flash
 			// reads during a blend without disturbing the blended state the sensors are reading.
-			Light->SetIntensity(CurrentState.SunIntensity + LightningFlash * LightningSunBoost);
+			Light->SetIntensity(CurrentState.SunIntensity * Daylight + LightningFlash * LightningSunBoost);
 		}
 	}
 
@@ -435,12 +433,17 @@ void AAeroWeatherDirector::AdvanceWeather(float DeltaSeconds)
 	// Manual mode owns the atmosphere: there is no blend to advance, and an auto-cycle would fight
 	// the sliders for control of the same state. Only the blend and cycle work is skipped, because
 	// the visual weather has to keep following the viewer either way.
-	if (!bManualWeatherActive)
+	if (IsFollowingLivingWorld())
 	{
+		AdvanceLivingWorld();
+	}
+	else if (!bManualWeatherActive)
+	{
+		PushSurface(FMath::Clamp(CurrentState.PrecipitationMmPerHour / 12.0f, 0.0f, 1.0f), CurrentPreset == EAeroWeatherPreset::Snow ? 0.75f : 0.0f);
 		if (IsBlending())
 		{
 			BlendElapsed = FMath::Min(BlendElapsed + DeltaSeconds, BlendDuration);
-			CurrentState = BlendStates(BlendFromState, BlendToState, BlendElapsed / BlendDuration);
+			CurrentState = AeroBlendWeather(BlendFromState, BlendToState, BlendElapsed / BlendDuration);
 			ApplyCurrentState();
 
 			if (BlendElapsed >= BlendDuration)
@@ -470,7 +473,10 @@ FVector AAeroWeatherDirector::ResolveFXAnchor() const
 		{
 			if (const APlayerCameraManager* Camera = PlayerController->PlayerCameraManager)
 			{
-				return Camera->GetCameraLocation();
+				// While somebody follows the drone, the weather belongs around the drone: its own camera has to see it too.
+				const APawn* Pawn = PlayerController->GetPawn();
+				const FVector Eye = Camera->GetCameraLocation();
+				return Pawn && FVector::DistSquared(Pawn->GetActorLocation(), Eye) < FMath::Square(3000.0) ? Pawn->GetActorLocation() : Eye;
 			}
 		}
 	}
@@ -514,22 +520,16 @@ void AAeroWeatherDirector::BindWeatherFX()
 		Component = NewComponent;
 	};
 
-	EnsureSystem(RainFX, RainSystemPath, TEXT("Intensity"), TEXT("rain"));
 	EnsureSystem(FogMistFX, FogMistSystemPath, TEXT("Intensity"), TEXT("mist"));
 	EnsureSystem(CloudDeckFX, CloudDeckSystemPath, TEXT("Coverage"), TEXT("cloud"));
-	EnsureSystem(SnowFX, SnowSystemPath, TEXT("Intensity"), TEXT("snow"));
 
-	UE_LOG(LogAeroSentinel, Log, TEXT("Weather VFX bound: rain=%s mist=%s cloud=%s snow=%s"),
-		RainFX != nullptr ? TEXT("yes") : TEXT("MISSING"),
+	UE_LOG(LogAeroSentinel, Log, TEXT("Weather VFX bound: mist=%s cloud=%s"),
 		FogMistFX != nullptr ? TEXT("yes") : TEXT("MISSING"),
-		CloudDeckFX != nullptr ? TEXT("yes") : TEXT("MISSING"),
-		SnowFX != nullptr ? TEXT("yes") : TEXT("MISSING"));
+		CloudDeckFX != nullptr ? TEXT("yes") : TEXT("MISSING"));
 
 	// Drop the cached values so the next push always reaches the fresh components.
-	RainFXIntensity = -1.0f;
 	MistFXIntensity = -1.0f;
 	CloudFXCoverage = -1.0f;
-	SnowFXIntensity = -1.0f;
 }
 
 void AAeroWeatherDirector::UpdateLightning(float DeltaSeconds)
@@ -538,6 +538,13 @@ void AAeroWeatherDirector::UpdateLightning(float DeltaSeconds)
 	if (const UAeroSimClockSubsystem* Clock = GetWorld() != nullptr ? GetWorld()->GetSubsystem<UAeroSimClockSubsystem>() : nullptr)
 	{
 		NowSeconds = Clock->GetSimulationSeconds();
+	}
+
+	if (IsFollowingLivingWorld())
+	{
+		// The plan decides when and where; AdvanceLivingWorld starts each flash.
+		LightningFlash = FMath::Max(0.0f, LightningFlash - DeltaSeconds / FMath::Max(0.05f, LightningFlashSeconds));
+		return;
 	}
 
 	// Lightning is a threshold effect: a drizzle never produces it, and the strike rate climbs with
@@ -568,7 +575,7 @@ void AAeroWeatherDirector::UpdateLightning(float DeltaSeconds)
 	}
 }
 
-void AAeroWeatherDirector::SpawnLightningBolt()
+void AAeroWeatherDirector::SpawnLightningBolt(const FVector* Ground)
 {
 	UWorld* World = GetWorld();
 	if (World == nullptr || LightningBoltSystemPath.IsNull())
@@ -589,10 +596,11 @@ void AAeroWeatherDirector::SpawnLightningBolt()
 		FMath::Min(LightningBoltMinDistanceCm, LightningBoltMaxDistanceCm),
 		FMath::Max(LightningBoltMinDistanceCm, LightningBoltMaxDistanceCm));
 
-	const FVector Strike = ResolveFXAnchor()
+	const FVector Strike = Ground ? *Ground : ResolveFXAnchor()
 		+ FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0.0f) * Distance
 		- FVector(0.0f, 0.0f, 12000.0f);
 
+	if (Ambience) Ambience->Thunder(FVector::Dist(Strike, ResolveFXAnchor()) / 100.0f);
 	UNiagaraFunctionLibrary::SpawnSystemAtLocation(World, Bolt, Strike,
 		FRotator(0.0f, FMath::FRandRange(0.0f, 360.0f), 0.0f), FVector(1.0f),
 		true, true, ENCPoolMethod::None);
@@ -619,22 +627,154 @@ void AAeroWeatherDirector::UpdateWeatherFX(float DeltaSeconds)
 
 	const float Rain = bFallingAsSnow ? 0.0f : FMath::Clamp(CurrentState.PrecipitationMmPerHour / 25.0f, 0.0f, 1.0f);
 	const float Snow = bFallingAsSnow ? FMath::Clamp(CurrentState.PrecipitationMmPerHour / 10.0f, 0.0f, 1.0f) : 0.0f;
-	const float Mist = FMath::Clamp((CurrentState.FogDensity - 0.008f) / 0.082f + 0.12f * Rain, 0.0f, 1.0f);
+	// Drifting banks belong to real fog. Thinner haze is the height fog's job: single banks would cross the camera like curtains.
+	const float Mist = FMath::Clamp((CurrentState.FogDensity - 0.055f) / 0.035f, 0.0f, 1.0f);
 	const float Coverage = FMath::Clamp(CurrentState.CloudCoverage, 0.0f, 1.0f);
-	if (RainFX && Rain > 0)
+	if (!LastFXAnchor.Equals(Anchor, 6000.0))
 	{
-		const float Gust = FMath::Sin(GetWorld()->GetTimeSeconds() * 0.8f);
-		const float Slant = FMath::Min(32.0f, CurrentState.WindSpeedMps * (1.3f + 0.25f * Gust));
-		RainFX->SetWorldLocationAndRotation(Anchor, FRotator(Slant, 0, 0));
+		// The view has jumped. Drops and mist left hanging in the old place would drift in front of it.
+		for (UNiagaraComponent* FX : { FogMistFX.Get(), CloudDeckFX.Get() }) if (FX) FX->ResetSystem();
 	}
-	if (SnowFX && Snow > 0) SnowFX->SetWorldLocation(Anchor);
+	LastFXAnchor = Anchor;
+	UpdateFalling(DeltaSeconds, Anchor, Rain, Snow);
 	if (FogMistFX && Mist > 0) FogMistFX->SetWorldLocation(Anchor - FVector(0, 0, 850));
-	if (CloudDeckFX && Coverage > 0) CloudDeckFX->SetWorldLocation(Anchor);
-	DriveEmitter(RainFX, TEXT("Intensity"), FMath::Sqrt(Rain), RainFXIntensity);
-	DriveEmitter(SnowFX, TEXT("Intensity"), Snow, SnowFXIntensity);
+	if (CloudDeckFX && Coverage > 0) CloudDeckFX->SetWorldLocation(Anchor + FVector(0, 0, 14000)); // clear of the hillsides
 	DriveEmitter(FogMistFX, TEXT("Intensity"), Mist, MistFXIntensity);
 	DriveEmitter(CloudDeckFX, TEXT("Coverage"), Coverage, CloudFXCoverage);
 	UpdateRainImpacts(Anchor, Rain);
+	AeroHazard::SetSurfaceValue(GetWorld(), TEXT("Clock"), FLinearColor(FMath::Fmod(GetWorld()->GetSubsystem<UAeroSimClockSubsystem>()->GetSimulationSeconds(), 1000.0), CurrentState.WindSpeedMps, GetGroundLight(), 0));
+	if (Ambience) Ambience->Update(bFallingAsSnow ? 0.0f : CurrentState.PrecipitationMmPerHour, CurrentState.WindSpeedMps);
+}
+
+float AAeroWeatherDirector::GetGroundLight() const
+{
+	const float Sun = Daylight * CurrentState.SunIntensity + LightningFlash * LightningSunBoost;
+	const float Sky = FMath::Max(Daylight, 0.1f) * CurrentState.SkyLightIntensity + LightningFlash * LightningSkyBoost;
+	return Sun / UE_PI + 0.6f * Sky;
+}
+
+void AAeroWeatherDirector::UpdateFalling(float DeltaSeconds, const FVector& Anchor, float Rain, float Snow)
+{
+	constexpr double BoxCm = 5000.0; // the same number as in M_AeroFalling
+	const bool bAny = Rain > 0.0f || Snow > 0.0f;
+	if (!bAny || !AeroHazard::CanDraw())
+	{
+		if (Falling) Falling->SetVisibility(false);
+		return;
+	}
+	if (!Falling)
+	{
+		// Only the corner of each quad and its random numbers matter: the material decides where it is.
+		constexpr int32 Drops = 6000;
+		TArray<FVector> Points;
+		TArray<int32> Triangles;
+		TArray<FVector2D> Corner, Place, More;
+		FRandomStream Random(7);
+		for (int32 Drop = 0; Drop < Drops; ++Drop)
+		{
+			const FVector Spot(Random.FRand(), Random.FRand(), Random.FRand());
+			const float Rank = (Drop + 0.5f) / Drops;
+			for (int32 Index = 0; Index < 4; ++Index)
+			{
+				Points.Add((Spot - 0.5) * BoxCm);
+				Corner.Emplace(Index & 1, Index >> 1);
+				Place.Emplace(Spot.X, Spot.Y);
+				More.Emplace(Spot.Z, Rank);
+			}
+			for (const int32 Index : { 0, 1, 2, 2, 1, 3 }) Triangles.Add(Drop * 4 + Index);
+		}
+		Falling = AeroHazard::AddSurface(*this, TEXT("M_AeroFalling"));
+		Falling->ComponentTags.Add(AeroHazard::UnlabelledTag);
+		Falling->SetBoundsScale(3.0f);
+		Falling->SetAbsolute(true, true, true);
+		Falling->CreateMeshSection_LinearColor(0, Points, Triangles, {}, Corner, Place, More, {}, {}, {}, false);
+		FallingMaterial = Falling->CreateDynamicMaterialInstance(0);
+	}
+	const bool bSnow = Snow > 0.0f;
+	const FVector Speed = GetWindVelocity() * (bSnow ? 0.8 : 0.6) - FVector(0, 0, bSnow ? 130.0 : 900.0);
+	FallenCm += Speed * DeltaSeconds;
+	for (int32 Axis = 0; Axis < 3; ++Axis) FallenCm[Axis] = FMath::Fmod(FallenCm[Axis], BoxCm);
+	Falling->SetVisibility(true);
+	Falling->SetWorldLocation(Anchor);
+	if (!FallingMaterial) return;
+	FallingMaterial->SetVectorParameterValue(TEXT("Fallen"), FLinearColor(FallenCm.X, FallenCm.Y, FallenCm.Z, bSnow ? 1.0f : 0.0f));
+	FallingMaterial->SetVectorParameterValue(TEXT("Way"), FLinearColor(Speed.X, Speed.Y, Speed.Z, bSnow ? Snow : FMath::Sqrt(Rain)));
+}
+
+FVector AAeroWeatherDirector::GetWindVelocity() const
+{
+	return FVector(FMath::Cos(WindHeading), FMath::Sin(WindHeading), 0.0) * CurrentState.WindSpeedMps * 100.0;
+}
+
+void AAeroWeatherDirector::FollowLivingWorld()
+{
+	bManualWeatherActive = false;
+	bFollowLivingWorld = true;
+	StrikePlanStart = -1.0;
+	AdvanceLivingWorld();
+}
+
+void AAeroWeatherDirector::StopFollowingLivingWorld()
+{
+	if (!bFollowLivingWorld) return;
+	bFollowLivingWorld = false;
+	Daylight = 1.0f;
+	WindHeading = 0.0;
+	if (SunLight) SunLight->SetActorRotation(AuthoredSun);
+	SetWeatherPreset(InitialPreset, 0.0f);
+	PushSurface(0.0f, 0.0f);
+}
+
+void AAeroWeatherDirector::AdvanceLivingWorld()
+{
+	const auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>();
+	if (!Living || !Living->IsRunning()) return;
+	const FAeroWorldPlan& Plan = Living->GetPlan();
+	const double Now = Living->GetPlanTime();
+	CurrentState = Plan.WeatherAt(Now);
+	const EAeroWeatherPreset Preset = Plan.LegAt(Now).Preset;
+	if (Preset != CurrentPreset) UE_LOG(LogAeroSentinel, Log, TEXT("The weather turns to %s"), *WeatherPresetToString(Preset));
+	CurrentPreset = TargetPreset = Preset;
+	WindHeading = Plan.WindHeading;
+	if (StrikePlanStart != Living->GetStartSimSeconds())
+	{
+		StrikePlanStart = Living->GetStartSimSeconds();
+		StrikesShown = 0;
+	}
+	for (; StrikesShown < Plan.Strikes.Num() && Plan.Strikes[StrikesShown].Time <= Now; ++StrikesShown)
+	{
+		LightningFlash = 1.0f;
+		SpawnLightningBolt(&Plan.Strikes[StrikesShown].Ground);
+	}
+	SetSunHour(Plan.HourAt(Now));
+	ApplyCurrentState();
+	const FAeroGroundState Ground = Plan.GroundAt(Now);
+	PushSurface(FMath::Clamp(Ground.Soil * 0.6f + CurrentState.PrecipitationMmPerHour / 25.0f, 0.0f, 1.0f), Ground.Snow);
+}
+
+void AAeroWeatherDirector::SetSunHour(double Hour)
+{
+	if (!SunLight) return;
+	// Gangtok in spring or autumn: up at six in the east, highest in the south at noon. World X is east and Y is south.
+	const double Angle = (Hour - 6.0) / 12.0 * UE_DOUBLE_PI;
+	const double Highest = FMath::DegreesToRadians(63.0);
+	const FVector ToSun(FMath::Cos(Angle), FMath::Sin(Angle) * FMath::Cos(Highest), FMath::Sin(Angle) * FMath::Sin(Highest));
+	Daylight = FMath::Clamp(static_cast<float>(ToSun.Z) * 6.0f + 0.35f, 0.03f, 1.0f); // never pitch dark
+	// At night the same light stands in for the moon, opposite the sun.
+	const FVector Source = ToSun.Z > -0.05 ? ToSun : -ToSun;
+	SunLight->SetActorRotation((-Source).Rotation());
+}
+
+void AAeroWeatherDirector::PushSurface(float Wetness, float Snow)
+{
+	if (!SurfaceParameters || (FMath::IsNearlyEqual(Wetness, PushedWetness, 0.005f) && FMath::IsNearlyEqual(Snow, PushedSnow, 0.005f))) return;
+	if (UMaterialParameterCollectionInstance* Surface = GetWorld()->GetParameterCollectionInstance(SurfaceParameters))
+	{
+		Surface->SetScalarParameterValue(TEXT("Wetness"), Wetness);
+		Surface->SetScalarParameterValue(TEXT("Snow"), Snow);
+		PushedWetness = Wetness;
+		PushedSnow = Snow;
+	}
 }
 
 void AAeroWeatherDirector::UpdateRainImpacts(const FVector& Anchor, float RainAmount)

@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "CoreMinimal.h"
 #include "Sensors/AeroSensorComponent.h"
 #include "AeroRgbCameraComponent.generated.h"
@@ -85,6 +87,13 @@ public:
 	UTextureRenderTarget2D* GetRenderTarget() const { return RenderTarget; }
 
 protected:
+	/** Mean brightness, 0-1 on the display scale, of the last frame that was read back. Written by the render thread. */
+	TSharedRef<std::atomic<float>> LastBrightness = MakeShared<std::atomic<float>>(-1.0f);
+
+	/** Exposure in stops: set from the light of the hour and the weather, plus a small correction from the last pictures. */
+	float ExposureStops = 0.0f;
+	float ExposureCorrection = 0.0f;
+
 	virtual void CaptureSample(double SimulationSeconds) override;
 
 	/** Configure the image worker using settings copied at capture time. */
@@ -121,5 +130,15 @@ protected:
 		const TArray<FVector2D>& PixelPoints, uint8 Value);
 
 private:
+	/** Distance along the optical axis to whatever each pixel shows, for the frame just captured. */
+	bool ReadSceneDepth(TArray<FLinearColor>& OutDepth) const;
+
+	/** Same view as SceneCapture, but holding scene depth. It decides which parts of a hazard are visible. */
+	UPROPERTY()
+	TObjectPtr<USceneCaptureComponent2D> DepthCapture;
+
+	UPROPERTY()
+	TObjectPtr<UTextureRenderTarget2D> DepthTarget;
+
 	TArray<TWeakPtr<FImageWriteTask>> PendingImages;
 };

@@ -1,10 +1,144 @@
-# Training the temporal risk model from Unreal data
+# Training the models in the simulation
+
+Everything here runs in software; no drone or other hardware is involved. `scripts/train.ps1` starts its own
+headless Unreal simulation and stops it afterwards, so the editor does not need to be open. Run it from the
+repository root in PowerShell.
+
+| Model (module) | Commands | Needs |
+|---|---|---|
+| Flight policy, PPO (C1) | `fly`, then `test` | `rl` packages |
+| Patrol agent, PPO: finds and reports disasters | `patrol`, then `patrol-test` | a trained flight policy for the test |
+| Risk forecast, LSTM and XGBoost (D4) | `data`, then `risk` | `ml` packages |
+| Hazard detector, YOLO (D1) | `data -Images`, then `detect` | `ml` packages |
+
+```powershell
+.\scripts\train.ps1 fly
+```
+
+This trains for 1,000,000 steps and then compares the policy with random actions on 50 unseen scenarios.
+About once a minute it prints the success and crash rate of the last 100 flights and the time left.
+
+- **Stop** with Ctrl+C. Progress is saved.
+- **Continue** a stopped run with `.\scripts\train.ps1 fly -Resume`. To train a finished run for longer, also give
+  a larger total, such as `-Steps 2000000`.
+- **Start another** with `-Name second`. An existing run is never overwritten.
+- **Check** the best policy on 50 other scenarios with `.\scripts\train.ps1 test`.
+
+Results are in `runs/flight/`: `main.pt` (final policy), `main-best.pt` (highest success over 100 training
+flights), `main-checkpoints/`, `main.monitor.csv` (one row per flight) and `main.metrics.json` (the evaluation).
+
+The `data` command flies a scripted pilot over the hazards of 20 seeded scenarios. Run it again to finish
+an interrupted dataset, or with `-FirstSeed 21` to add 20 more. It stops before the drive has less than 3 GB free.
+
+If Unreal Engine 5.8 is not found, add `-Engine "D:\UE_5.8"`. After changing C++ code, rebuild the project
+before training. Close the Unreal Editor if memory is short: each simulation needs about 2 GB without images.
+
+## The living world
+
+A living world starts from a seed: the same seed always gives the same weather and the same disasters. Weather
+develops by itself (sun, cloud, rain, storms with lightning, fog, snow), wind and time of day change, and the
+ground remembers it: soil soaks, streams rise, vegetation dries out and snow builds up. Disasters follow from that
+state. Long rain leads to floods and landslides, dry fuel or lightning to forest fires, strong wind to storm damage,
+deep snow to avalanches. Earthquakes come unannounced and can damage buildings or start a landslide.
+
+`data`, `patrol` and `patrol-test` use living worlds. Flight training keeps its simpler fixed scenarios.
+
+To look at the disasters, open the level in the editor, press Play and use the console:
+
+- `aero.Look flood` shows one; the others are `fire`, `landslide`, `quake`, `damage`, `storm` and `avalanche`. A
+  number after the name starts it that many seconds in.
+- `aero.Tour` shows them all in turn and saves a picture of each.
+
+## The patrol agent
+
+```powershell
+.\scripts\train.ps1 patrol
+.\scripts\train.ps1 patrol-test
+```
+
+The agent patrols for 15 minutes without being told what will happen or where. Every ten seconds it chooses where to
+fly next and whether to report a disaster, with its type and place. It sees its own sensors, camera sightings and a
+map of what it has seen so far. It gains for correct reports, more for early ones, and loses for false
+reports, for disasters that nobody reported and for crashes. The trained flight policy does the flying.
+
+Training takes place in a fast copy of 4,000 planned worlds, because millions of decisions would take weeks in Unreal.
+There the camera detector is imitated, with misses, wrong types and lookalikes. `patrol-test` then flies the agent in
+the real simulation, through 20 worlds it has not seen, against a fixed search pattern with a fixed reporting rule.
+Its camera sightings are still imitated there, so the result does not show how well it works with the real detector.
+
+Results are in `runs/patrol/`: `main.pt`, `main.metrics.json` (training) and `main.exam.json` (test).
+
+## Set up
+
+Install the packages from the repository root (Python 3.11+). Leave out `,ml` if you only train the flight policy:
+
+```powershell
+$venv = Join-Path (Resolve-Path '.').Path '.venv'
+$env:PIP_CACHE_DIR = Join-Path $venv 'pip-cache'
+$env:TEMP = Join-Path $venv 'tmp'
+$env:TMP = $env:TEMP
+New-Item -ItemType Directory -Force $env:PIP_CACHE_DIR, $env:TEMP | Out-Null
+& (Join-Path $venv 'Scripts\python.exe') -m pip install `
+  --cache-dir $env:PIP_CACHE_DIR `
+  -e .\packages\schemas -e ".\python[rl,ml]"
+```
+
+The virtual environment, pip download cache, and temporary install files are all placed beneath
+the repository's `.venv` directory. When the repository is on D:, these files stay on D: as well.
+
+## Measured results and limits
+
+Flight policy, 300,000 steps with the default settings on a laptop CPU (just under 10 minutes): 18 of 20 unseen
+scenarios reached the goal with no crash. Random actions reached none and crashed 17 times. This is one run with
+one training seed, in simulation.
+
+Patrol agent, 5,000,000 decisions (about 20 minutes on a laptop CPU), against a fixed search pattern whose reporting
+threshold was tuned for it:
+
+| Unseen worlds | Pilot | Disasters found | Reports that were right | False reports per patrol | Crashes |
+|---|---|---|---|---|---|
+| 40, flown in Unreal | Agent | 33 % | 83 % | 0.17 | 0 |
+| 40, flown in Unreal | Fixed pattern | 25 % | 83 % | 0.12 | 0 |
+| 1,000, fast copy | Agent | 38 % | 79 % | 0.21 | not modelled |
+| 1,000, fast copy | Fixed pattern | 28 % | 72 % | 0.23 | not modelled |
+
+The lead is clear over 1,000 worlds; 40 are too few to prove it in Unreal. The agent still misses about two thirds of the
+disasters: one drone sees little of the area in 15 minutes. It is one run with one training seed, and the camera
+sightings were imitated.
+
+Risk LSTM, 12 recorded scenarios (1,605 windows, 248 of them held out): it trains and saves, but it is far from
+reliable. At 0.5, precision/recall was 0.54/0.38 for flood, 0.88/1.00 for fire, 0.36/1.00 for landslide and
+0.16/1.00 for structural damage, the last on only 5 examples. Record more scenarios before judging it.
+
+XGBoost on the same windows and split did worse: 0.56/0.13 for flood, 0/0 for fire, 0.43/0.13 for landslide and
+0.25/0.20 for structural damage.
+
+YOLO detector, 6 recorded scenarios (600 training and 120 held-out frames, 15 epochs, 47 minutes on a laptop CPU):
+mAP50 0.18 overall; fire 0.36, earthquake 0.31, structural damage 0.16, landslide 0.07, flood 0.03. It was still
+improving when it stopped. Record more scenarios and train for longer before using it. The app has no earthquake
+hazard, so it ignores that class. Training starts from the local synthetic model and sends no usage statistics.
+
+- **The risk and detector results above are from before the living world.** Their recordings show the old visuals
+  and hazards at random times. Record new scenarios under a new name
+  (`data -Name living`, then `risk -Name living`) and train both again before using them.
+- **Risk data.** The drone visits the sites of coming disasters and some quiet places, one at a time. Earthquakes,
+  storm damage and avalanches are left out, because the risk model does not forecast them.
+- **Detector data.** A box surrounds the parts of a hazard the camera can see, found by comparing its meshes with
+  the scene depth. Hidden hazards stay in the JSON record, marked `occluded`, but are not labels. Labels are
+  version `aero.labels/4`; the dataset builder refuses to mix them with older recordings.
+- **Hazards are animated but not photographic**: flowing muddy water, a fire front with smoke and burnt ground,
+  sliding rock, cracks, collapsing walls, fallen trees and powder snow. A detector trained on them will not recognise
+  real disasters reliably. There is no smoke class.
+
+# The risk model in detail
 
 The risk-training pipeline consumes the scalar sensor records and disaster timeline written by
 `unreal/AeroSentineal 5.8 - 5`. By default it trains one multi-label LSTM to forecast floods, fires,
 landslides, and structural damage at a sampled location.
 
-## Generate a dataset
+## Generate a dataset by hand
+
+`scripts/train.ps1 data` does all of this. To record a dataset from the editor instead:
 
 1. Open `unreal/AeroSentineal 5.8 - 5/AeroSentineal.uproject` in Unreal Engine and run `L_Gangtok`.
 2. Keep the simulation running long enough to cover the input window and forecast horizon. Scalar
@@ -59,7 +193,7 @@ used the drone's current location as its own waypoint, exposed ground-truth haza
 policy vector, and left externally controlled drones in the charging state. Those issues are
 corrected in the bridge and pawn: each action now advances a fixed simulation interval before reward
 and next observation are published; resets choose a real patrol goal and accept an explicit
-scenario seed; the 21-value policy observation contains relative goal position and sensor/
+scenario seed; the policy observation contains relative goal position and sensor/
 proprioceptive values, not hazard labels or hazard locations; the battery drains during control;
 and success/failure rewards are one-shot.
 
@@ -102,22 +236,6 @@ This is not a camera-perception policy, ROS 2/PX4 controller, or flight-ready ar
 Engine 5.8.4 the build, a full dashboard mission and a 1,024-step PPO smoke run have completed with
 this physics. No policy has yet been trained to competence on it.
 
-Install the optional RL dependencies from the repository root (Python 3.11+):
-
-```powershell
-$venv = Join-Path (Resolve-Path '.').Path '.venv'
-$env:PIP_CACHE_DIR = Join-Path $venv 'pip-cache'
-$env:TEMP = Join-Path $venv 'tmp'
-$env:TMP = $env:TEMP
-New-Item -ItemType Directory -Force $env:PIP_CACHE_DIR, $env:TEMP | Out-Null
-& (Join-Path $venv 'Scripts\python.exe') -m pip install `
-  --cache-dir $env:PIP_CACHE_DIR `
-  -e .\packages\schemas -e ".\python[rl]"
-```
-
-The virtual environment, pip download cache, and temporary install files are all placed beneath
-the repository's `.venv` directory. When the repository is on D:, these files stay on D: as well.
-
 Run the bridge, environment, trainer and seed-audit tests without launching Unreal:
 
 ```powershell
@@ -127,61 +245,28 @@ Run the bridge, environment, trainer and seed-audit tests without launching Unre
   python\tests\test_unreal_rl_training.py -q
 ```
 
-Open `unreal/AeroSentineal 5.8 - 5/AeroSentineal.uproject` in Unreal Engine and press **Play** in
-`L_Gangtok` for the interactive bridge check. For training, stop PIE and launch one standalone
-low-overhead simulation from the repository root:
+Unreal sends 21 values: position, velocity, yaw, altitude, battery, goal, measured temperature and PM2.5,
+roll, pitch, yaw rate, horizontal wind, and downward and forward range. There are no camera pixels.
+`UnrealDroneEnv` turns the horizontal vectors into the drone's heading frame, the frame its actions use, and
+adds the direction and logarithmic distance to the goal: 25 values in all. Policies trained on other inputs
+are refused. An action lasts 0.1 simulated seconds and an episode at most 60.
 
-```powershell
-.\scripts\start_valley.ps1 -Profile Training
-```
+### How the trainer talks to Unreal
 
-The `Training` profile uses `-nullrhi` by default, disables camera-frame writes and ray tracing,
-and removes the frame-rate cap. The 21-value policy observation contains position, velocity, yaw,
-altitude, battery, relative goal, measured temperature, PM2.5, roll, pitch, yaw rate, horizontal wind,
-and downward and forward range; it does not contain camera
-pixels. The action duration remains 0.1 seconds and the runtime-enforced episode limit is 60 simulated
-seconds. If scalar observations fail under null RHI, use
-`.\scripts\start_valley.ps1 -Profile Training -Offscreen` to retain rendering without
-camera-frame writes, then verify resource use before training.
+`train_unreal_rl train --launch`, which `scripts/train.ps1` uses, starts Unreal with `-AeroBridgePort`. That
+opens a socket on 127.0.0.1, so only programs on this computer can reach it. Without rendering, Unreal answers
+several steps per frame: about 0.8 ms per step, against 64 ms for the files under `Simulation/AgentBridge`. Both links
+carry the same messages and fly identical trajectories. The dashboard and its missions still use the files.
+`-AeroNoRecords` keeps training from writing thousands of sensor and report files an hour.
 
-Wait until `L_Gangtok` and the drone have loaded before starting Python; the launcher's initial
-profile/path messages appear before Unreal is ready to accept the first reset. In
-`Saved/Logs/AeroSentineal.log`, wait for the drone's `docked at home` startup message. Run only one
-trainer against a bridge directory and output prefix at a time.
+To use a simulation you started yourself, leave out `--launch` and give `--bridge-directory`, and
+`--bridge-port` if it has one. Run only one trainer per simulation.
 
-In another terminal, with the standalone simulation running, start with a short smoke run:
-
-```powershell
-.\.venv\Scripts\python.exe -m aerosentinel.autonomy.train_unreal_rl train `
-  --output runs/unreal-pytorch-ppo-smoke/aerosentinel-unreal-ppo `
-  --timesteps 1024 `
-  --rollout-steps 256 `
-  --batch-size 256 `
-  --epochs 10 `
-  --checkpoint-every 512 `
-  --eval-episodes 1 `
-  --seed 42 `
-  --eval-seed 10000 `
-  --bridge-poll-interval 0.005 `
-  --device cpu
-```
-
-The trainer implements PPO directly in PyTorch with a tanh-squashed Gaussian actor, value critic,
-generalized advantage estimation, and the clipped policy objective. It uses normalized
-four-component actions and a normalized 21-value observation, runs one live Unreal instance, logs
-completed episodes, saves resumable `.pt` checkpoints, and evaluates the final model deterministically
-on the separate `--eval-seed` sequence. Increase
-`--timesteps` and evaluation episodes for experiments; tune PPO parameters only against validation
-scenarios, then reserve a new seed range for the final test. Training episode seeds and success are
-recorded in a `.monitor.csv`; the trainer rejects evaluation seeds that overlap completed training
-episodes. Install `tensorboard` before using `--tensorboard-log runs/unreal-ppo`. The metrics report
-includes training configuration, training/evaluation seeds, episode returns and lengths, and goal
-success rate. PyTorch checkpoints use the `.pt` extension. Evaluate one independently with:
-
-The trainer currently collects from one Unreal environment. Before adding parallel PPO collection,
-first verify that two standalone Unreal instances fit in memory when each has a distinct
-`AEROSENTINEL_UNREAL_BRIDGE_DIR`. The trainer does not read that variable: pass it the same path with
-`--bridge-directory`. This machine previously exhausted memory during a rendered launch.
+The trainer implements PPO in PyTorch with a tanh-squashed Gaussian actor, value critic, generalized advantage
+estimation and the clipped objective. If Unreal stalls, for example because the computer slept, the trainer
+drops that episode and goes on. It rejects evaluation seeds that overlap training episodes. Tune settings
+only against validation scenarios, then reserve a new seed range for the final test. Install `tensorboard`
+before using `--tensorboard-log`. See all options with `train_unreal_rl train --help`.
 
 The trainer defaults to PyTorch's standard linear-layer initialization because orthogonal
 initialization triggered a native access violation with the installed Windows CPU PyTorch build.
@@ -189,9 +274,9 @@ Pass `--orthogonal-init` only when that initialization has been verified on the 
 
 ```powershell
 .\.venv\Scripts\python.exe -m aerosentinel.autonomy.train_unreal_rl evaluate `
-  models/aerosentinel-unreal-ppo.pt `
-  --episodes 20 `
-  --seed 10000 `
+  runs/flight/main-best.pt --launch `
+  --episodes 50 `
+  --seed 500000 `
   --device cpu
 ```
 
@@ -200,12 +285,6 @@ The trainer reports all outputs as `simulation_only: true` and `deployable: fals
 execution and held-out-seed results are still required and are not claimed by this repository change.
 
 ## Train
-
-Install the optional ML dependencies from the repository root:
-
-```powershell
-python -m pip install -e packages/schemas -e "python[ml]"
-```
 
 Train from the Unreal dataset:
 
@@ -216,6 +295,14 @@ python -m aerosentinel.intelligence.train_risk `
   --window-steps 12 `
   --horizon-seconds 300
 ```
+
+Add `--model xgboost` to train gradient-boosted trees instead, one classifier per hazard, on the same inputs,
+labels and held-out scenarios. They see each reading's last value, mean, range and change over the window.
+Compare the two `.metrics.json` reports before choosing one; `risk_xgboost.load_xgboost_predictor` loads the result.
+
+Hazards in newly recorded scenarios follow from simulated weather and ground state, by simple rules rather than
+measured statistics, so a model can learn causes within one scenario. For slow build-up over weeks, use the
+synthetic history further down.
 
 The loader combines sensor records at each simulation instant and uses measured rainfall,
 soil-moisture, water-depth, weather, gas, thermal, and location features. It uses future local

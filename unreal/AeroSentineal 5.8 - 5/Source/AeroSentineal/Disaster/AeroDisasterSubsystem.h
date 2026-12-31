@@ -122,12 +122,24 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Aero|Disaster")
 	void StartScenario(int32 Seed);
 
+	/** Put one hazard at a place as it is some seconds after it began, without a scenario around it. */
+	AAeroDisasterActor* ShowHazard(EAeroDisasterType Type, const FVector& Where, float SecondsSinceStart);
+
+	/** Whether the next scenarios get weather that develops by itself, with hazards that follow from it. */
+	void SetLivingWorld(bool bEnabled) { bLivingWorld = bEnabled; }
+	bool IsLivingWorld() const { return bLivingWorld; }
+	/** What set off a hazard of the living world; empty for any other. */
+	FString GetCause(const FString& InstanceId) const { return Causes.FindRef(InstanceId); }
+
 	UFUNCTION(BlueprintCallable, Category = "Aero|Disaster")
 	void StopScenario();
 
 	/** StopScenario followed by StartScenario: the episode boundary. */
 	UFUNCTION(BlueprintCallable, Category = "Aero|Disaster")
 	void ResetScenario(int32 Seed);
+
+	/** Files the next scenario under a run of its own, so a dataset can keep whole scenarios in one split. */
+	void BeginNewRun();
 	/**
 	 * Normalised ground shaking at a world point, 0..1, summed over every live earthquake instance.
 	 *
@@ -197,6 +209,12 @@ private:
 	 * hazards land in their own geography; falls back to a ring around the anchor and says so.
 	 */
 	FVector ResolveSpawnOrigin(EAeroZoneId PreferredZone, FRandomStream& Stream, const FVector& Anchor) const;
+
+	/** Spawn what the current world plan has in store. */
+	int32 SpawnPlannedHazards();
+	void WatchLivingWorld(float DeltaSeconds);
+	bool bLivingWorld = false;
+	TMap<FString, FString> Causes;
 
 	/** Every live instance, in registration order. */
 	UPROPERTY()

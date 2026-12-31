@@ -84,6 +84,19 @@ public:
 	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Geo")
 	double OriginAltitude = 0.0;
 
+	/** Each hazard starts 15 s into a scenario plus a seeded random share of this. Recording for the
+	 *  risk models uses a longer spread, so that there is time to watch a place before its hazard. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario", meta = (ClampMin = "0.0", Units = "s"))
+	float HazardStartSpreadSimSeconds = 150.0f;
+
+	/** Let weather develop by itself and hazards follow from it. Off: a fixed set of hazards in fixed weather. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario")
+	bool bLivingWorld = true;
+
+	/** Simulated seconds that six hours of weather are compressed into. A new stretch follows after that. */
+	UPROPERTY(config, EditAnywhere, BlueprintReadOnly, Category = "Scenario", meta = (ClampMin = "60.0", Units = "s"))
+	float LivingWorldHorizonSimSeconds = 900.0f;
+
 	// ---------------------------------------------------------------- Helpers
 
 	/** Absolute on-disk dataset root: project directory + DatasetRootDirectory. */

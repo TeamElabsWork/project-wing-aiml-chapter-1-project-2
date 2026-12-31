@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -366,3 +369,128 @@ def test_policy_from_another_flight_model_is_refused(tmp_path):
                                  observation_size=14, action_size=4, orthogonal_init=False)
     with pytest.raises(ValueError, match="different flight model"):
         train_unreal_rl._load_policy(torch, path, device="cpu", expected_observation_size=21)
+
+
+class _ScriptedEnvironment:
+    """Four-step episodes; ``fail_at`` raises once on that overall step, ``stop_at`` presses Ctrl+C."""
+
+    fail_at: int | None = None
+    stop_at: int | None = None
+    first_seeds: list[int] = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.observation_space = type("Space", (), {"shape": (25,)})()
+        self.action_space = type("Space", (), {"shape": (4,)})()
+        self.seed, self.length, self.total = 0, 0, 0
+
+    def reset(self, *, seed=None):
+        if seed is not None:
+            type(self).first_seeds.append(seed)
+        self.seed = seed if seed is not None else self.seed + 1
+        self.length = 0
+        return [0.1] * 25, {"scenario_seed": self.seed}
+
+    def step(self, _action):
+        self.total += 1
+        if self.total == type(self).stop_at:
+            type(self).stop_at = None
+            raise KeyboardInterrupt
+        if self.total == type(self).fail_at:
+            type(self).fail_at = None
+            raise TimeoutError("stalled")
+        self.length += 1
+        return [0.1] * 25, 1.0, self.length == 4, False, {"is_success": True, "crashed": False}
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    pytest.importorskip("torch")
+    environment = type("Environment", (_ScriptedEnvironment,), {"first_seeds": []})
+    monkeypatch.setattr(train_unreal_rl, "_load_environment", lambda: environment)
+    return environment
+
+
+def _arguments(output, *extra):
+    return train_unreal_rl._parser().parse_args([
+        "train", "--output", str(output), "--timesteps", "16", "--rollout-steps", "4", "--batch-size", "4",
+        "--epochs", "1", "--checkpoint-every", "8", "--eval-episodes", "1", *extra,
+    ])
+
+
+def test_stopped_training_resumes_from_where_it_was_with_new_scenarios(scripted, tmp_path, capsys):
+    output = tmp_path / "policy"
+    scripted.stop_at = 11
+    train_unreal_rl._train(_arguments(output))
+    assert "--resume" in capsys.readouterr().out
+    assert [step for step, _ in train_unreal_rl._checkpoints(output)] == [8, 10]
+    assert not output.with_suffix(".pt").exists()
+
+    train_unreal_rl._train(_arguments(output, "--resume"))
+
+    metrics = json.loads(output.with_suffix(".metrics.json").read_text(encoding="utf-8"))
+    assert metrics["resumed_from_step"] == 10
+    assert metrics["training_timesteps"] == 16
+    assert scripted.first_seeds[:2] == [42, 52]
+    assert set(metrics["training_scenario_seeds"]) >= {42, 43, 52}
+
+
+def test_training_survives_a_stalled_simulation(scripted, tmp_path):
+    scripted.fail_at = 6
+    output = tmp_path / "policy"
+    train_unreal_rl._train(_arguments(output))
+
+    metrics = json.loads(output.with_suffix(".metrics.json").read_text(encoding="utf-8"))
+    assert metrics["interruptions"] == 1
+    assert metrics["training_timesteps"] == 16
+
+
+def test_training_never_overwrites_an_earlier_run(scripted, tmp_path):
+    output = tmp_path / "policy"
+    train_unreal_rl._train(_arguments(output))
+    before = output.with_suffix(".pt").read_bytes()
+    with pytest.raises(SystemExit, match="--resume"):
+        train_unreal_rl._train(_arguments(output))
+    assert output.with_suffix(".pt").read_bytes() == before
+
+    for _, checkpoint in train_unreal_rl._checkpoints(output):
+        checkpoint.unlink()
+    with pytest.raises(SystemExit, match="cannot be continued"):
+        train_unreal_rl._train(_arguments(output, "--resume"))
+    assert output.with_suffix(".pt").read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="uses a Windows job")
+def test_simulation_stops_even_when_the_trainer_is_killed(tmp_path):
+    script = (
+        "import subprocess, sys, time\n"
+        "from aerosentinel.autonomy.unreal_launch import _stop_with_this_process\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "job = _stop_with_this_process(child)\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    trainer = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    child = trainer.stdout.readline().strip()
+    listing = ["tasklist", "/FI", f"PID eq {child}", "/NH"]
+    assert child in subprocess.run(listing, capture_output=True, text=True).stdout
+    trainer.kill()
+    trainer.wait()
+    deadline = time.monotonic() + 10
+    while child in subprocess.run(listing, capture_output=True, text=True).stdout:
+        assert time.monotonic() < deadline
+        time.sleep(0.2)
+
+
+def test_launched_simulation_is_headless_and_keeps_no_records(tmp_path):
+    from aerosentinel.autonomy.unreal_launch import simulation_command
+
+    training = simulation_command(tmp_path, tmp_path, 1234, tmp_path / "log", records=None, render=False)
+    assert "-nullrhi" in training and "-AeroBridgePort=1234" in training
+    assert "-AeroNoRecords" in training
+    collecting = simulation_command(tmp_path, tmp_path, 1234, tmp_path / "log", records=tmp_path / "data", render=True)
+    assert "-nullrhi" not in collecting
+    assert "-AeroNoRecords" not in collecting
+    assert any(item.endswith(f"DatasetRootDirectory={(tmp_path / 'data').as_posix()}") for item in collecting)

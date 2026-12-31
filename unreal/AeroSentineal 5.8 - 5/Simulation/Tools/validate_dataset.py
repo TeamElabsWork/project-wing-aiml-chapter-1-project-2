@@ -288,9 +288,10 @@ def check_record(record_path: Path, run_id: str, manifest: dict | None, classes:
         if not isinstance(polygon, list) or len(polygon) < 6 or len(polygon) % 2:
             report.error(f"{record_path}: instance {entry.get('instance_id')!r} has a malformed "
                          f"segmentation polygon")
-        elif any(not isinstance(value, (int, float)) or not 0.0 <= float(value) <= 1.0 for value in polygon):
+        # A hazard that runs off the picture keeps its whole outline, so points outside 0..1 are correct.
+        elif any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in polygon):
             report.error(f"{record_path}: instance {entry.get('instance_id')!r} has a polygon point "
-                         f"outside the normalised frame")
+                         f"that is not a finite number")
         else:
             report.stats["segmentation_polygons"] += 1
 

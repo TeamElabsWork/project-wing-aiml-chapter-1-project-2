@@ -28,7 +28,9 @@ namespace
 		TEXT("ForestFire"),
 		TEXT("Landslide"),
 		TEXT("StructuralDamage"),
-		TEXT("Earthquake")
+		TEXT("Earthquake"),
+		TEXT("StormDamage"),
+		TEXT("Avalanche")
 	};
 
 	const int32 GLabelClassCount = UE_ARRAY_COUNT(GLabelClassNames);
@@ -121,7 +123,7 @@ FString AeroDataset::GetLabelTaxonomyVersion()
 {
 	// Bumped because the class count grew from 4 to 5. Indices 0-3 are unchanged, so a consumer can
 	// keep training on the old columns, but a manifest that claims /1 is now wrong about the last one.
-	return TEXT("aero.labels/2");
+	return TEXT("aero.labels/4");
 }
 
 int32 AeroDataset::GetLabelClassCount()
@@ -148,6 +150,10 @@ int32 AeroDataset::GetLabelClassIndex(EAeroDisasterType Type)
 		return 3;
 	case EAeroDisasterType::Earthquake:
 		return 4;
+	case EAeroDisasterType::StormDamage:
+		return 5;
+	case EAeroDisasterType::Avalanche:
+		return 6;
 	case EAeroDisasterType::None:
 	default:
 		return INDEX_NONE;
@@ -156,7 +162,7 @@ int32 AeroDataset::GetLabelClassIndex(EAeroDisasterType Type)
 
 FString AeroDataset::WriteRunManifest(const UWorld* World)
 {
-	if (!World)
+	if (!World || !AeroRecord::IsRecording())
 	{
 		return FString();
 	}

@@ -44,6 +44,7 @@ namespace
 		case EAeroDisasterType::ForestFire:
 			return 3;
 		case EAeroDisasterType::Landslide:
+		case EAeroDisasterType::Avalanche:
 			return 2;
 		case EAeroDisasterType::Flood:
 			return 1;
@@ -147,6 +148,9 @@ bool UAeroHazardDetectionSubsystem::IsDetectionEnabled(EAeroDisasterType Type) c
 		return bLandslideEnabled;
 	case EAeroDisasterType::Earthquake:
 		return bEarthquakeEnabled;
+	case EAeroDisasterType::StormDamage:
+	case EAeroDisasterType::Avalanche:
+		return true;
 	default:
 		return false;
 	}

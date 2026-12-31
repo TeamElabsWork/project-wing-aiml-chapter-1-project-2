@@ -52,6 +52,9 @@ class _FakeBridge:
     def stop(self):
         self.done = True
 
+    def close(self):
+        pass
+
 
 def _policy_values(goal_x: float, goal_y: float, goal_z: float) -> tuple[float, ...]:
     return (80_000.0, 0.0, 20_000.0, 0.0, 0.0, 0.0, 0.0, 20_000.0, 1.0,
@@ -87,10 +90,10 @@ def test_unreal_rl_env_normalizes_observation_and_sends_bounded_seeded_action(mo
     environment = rl_env.UnrealDroneEnv(tmp_path)
 
     observation, info = environment.reset(seed=17)
-    assert observation.shape == (21,)
+    assert observation.shape == (25,)
     assert observation[0] == 1.0
     assert observation[9] == 0.5
-    assert np.allclose(observation[14:], [0.2, 0.0, 0.0, 0.2, 0.0, 1.0, 0.5])
+    assert np.allclose(observation[14:21], [0.2, 0.0, 0.0, 0.2, 0.0, 1.0, 0.5])
     assert info["scenario_seed"] == 17
     assert environment.bridge.seed == 17
 
@@ -156,3 +159,18 @@ def test_unreal_rl_env_invalid_step_observation_ends_local_episode(monkeypatch, 
         environment.step(np.zeros(4, dtype=np.float32))
     with pytest.raises(RuntimeError, match="reset the Unreal environment"):
         environment.step(np.zeros(4, dtype=np.float32))
+
+
+def test_observation_describes_the_goal_as_the_drone_would_have_to_fly_to_it():
+    # Facing world +Y (yaw 90 degrees, Unreal's clockwise convention), a goal along +Y is straight ahead
+    # and one along +X is to the left, which is negative "rightward".
+    values = list(_policy_values(3_000.0, 40_000.0, 0.0))
+    values[3:5] = [0.0, 1_500.0]
+    values[6] = 90.0
+    result = rl_env.UnrealDroneEnv._to_policy_observation(_observation(step=0, values=tuple(values)))
+
+    assert np.allclose(result[9:11], [0.5, -3_000.0 / 80_000.0], atol=1e-6)
+    assert np.allclose(result[3:5], [0.5, 0.0], atol=1e-6)
+    assert np.isclose(np.linalg.norm(result[21:24]), 1.0)
+    assert result[21] > 0.99
+    assert np.isclose(result[24], math.log1p(math.hypot(30.0, 400.0)) / 6.0)

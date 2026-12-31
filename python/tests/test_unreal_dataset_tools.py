@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[2]
 VALIDATOR = REPO / "unreal" / "AeroSentineal 5.8 - 5" / "Simulation" / "Tools" / "validate_dataset.py"
 BUILDER = REPO / "scripts" / "build_unreal_yolo_dataset.py"
 RUNS = ("run-a", "run-b")
-TAXONOMY_VERSION = "aero.labels/2"
+TAXONOMY_VERSION = "aero.labels/3"
 SCENARIO_ENGINE_VERSION = "3"
 
 

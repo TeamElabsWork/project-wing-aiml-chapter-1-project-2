@@ -20,6 +20,22 @@ SCREEN = {"terrain": [1.0, 0.55, 0.28, 0.13], "built": [1.0, 0.45, 0.16], "kit":
 CULL = {"Shrub": (18000, 24000), "Boulder": (32000, 42000), "Pole": (45000, 60000)}     # cm; trees below
 TREE_CULL = (220000, 260000)
 
+MATERIALS = "/Game/AeroSentinel/Disaster/World"              # DefaultEngine.ini redirects the first version of these here
+SURFACE = "/Game/AeroSentinel/Disaster/MPC_AeroSurface"     # made by generate_weather_materials.py
+WEATHERED = """
+float3 c = In.rgb; float rough = In.a, flat = saturate(Up.z);
+// Wet ground is darker and a little shinier. Soaked soil and grass stay rough: a mirror would show the sky as snow.
+float wet = Wetness * lerp(.45, 1, flat);
+c *= lerp(1, .55, wet); rough = lerp(rough, max(rough * .62, .45), wet);
+// Fire leaves black ground and stumps behind, with grey ash between.
+float2 toFire = Pos.xy - Burn.xy;
+float burnt = Burn.w * saturate((Burn.z - length(toFire) + (Fleck.r - .5) * 900) / 500);
+c = lerp(c, lerp(float3(.007,.006,.0055), float3(.040,.037,.035), Fleck.b * flat), burnt * .94); rough = lerp(rough, .96, burnt);
+// Snow settles on what faces the sky, thin patches first.
+float cover = saturate((Snow * 1.5 - (1 - smoothstep(.25, .75, Up.z)) - (1 - Fleck.g) * .45) * 3) * step(.02, Snow);
+c = lerp(c, float3(.80,.83,.88), cover * (1 - burnt * .7)); rough = lerp(rough, .72, cover);
+return float4(c, rough);"""
+
 assets, mel = unreal.EditorAssetLibrary, unreal.MaterialEditingLibrary
 tools = unreal.AssetToolsHelpers.get_asset_tools()
 meshes = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
@@ -59,7 +75,12 @@ def texture(name):
 # ------------------------------------------------------------------ materials
 class Graph:
     def __init__(self, name):
-        self.mat, self.y = tools.create_asset(name, TARGET, unreal.Material, unreal.MaterialFactoryNew()), 0
+        path, self.y = f"{MATERIALS}/{name}", 0
+        if assets.does_asset_exist(path):
+            self.mat = assets.load_asset(path)
+            mel.delete_all_material_expressions(self.mat)
+        else:
+            self.mat = tools.create_asset(name, MATERIALS, unreal.Material, unreal.MaterialFactoryNew())
 
     def node(self, kind, **props):
         n = mel.create_material_expression(self.mat, getattr(unreal, "MaterialExpression" + kind), -900, self.y)
@@ -97,19 +118,24 @@ class Graph:
         return n
 
     def finish(self, surface):
-        """surface: RGB colour, A roughness."""
+        """surface: RGB colour, A roughness. Rain, snow and fire change it on the way out."""
+        if assets.does_asset_exist(SURFACE):
+            state = {n: (self.node("CollectionParameter", collection=assets.load_asset(SURFACE), parameter_name=n), "") for n in ("Wetness", "Snow", "Burn")}
+            surface = self.custom(WEATHERED, {"In": (surface, ""), "Up": (self.node("VertexNormalWS"), ""), "Pos": (self.node("WorldPosition"), ""),
+                                              "Fleck": (self.sample(TEX["Noise"], 1.7), "RGB"), **state})
         for code, kind, prop in (("return S.rgb;", "CMOT_FLOAT3", "MP_BASE_COLOR"), ("return S.a;", "CMOT_FLOAT1", "MP_ROUGHNESS")):
             n = self.custom(code, {"S": (surface, "")}, kind)
             if not mel.connect_material_property(n, "", getattr(unreal.MaterialProperty, prop)):
                 raise RuntimeError("Material output link failed")
         mel.connect_material_property(self.node("Constant", r=0.25), "", unreal.MaterialProperty.MP_SPECULAR)
         mel.recompile_material(self.mat)
-        assets.save_loaded_asset(self.mat)
+        if not assets.save_loaded_asset(self.mat, False):
+            raise RuntimeError(f"Could not save {self.mat.get_name()}; is the project open elsewhere?")
         return self.mat
 
 
 def material(name, build):
-    path = f"{TARGET}/{name}"
+    path = f"{MATERIALS}/{name}"
     return assets.load_asset(path) if assets.does_asset_exist(path) else build(Graph(name))
 
 
@@ -334,10 +360,12 @@ ONLY_LEVEL = os.environ.get("GANGTOK_LEVEL_ONLY") == "1"
 TEX = {k: texture("T_Gangtok_" + k) for k in ("Ways", "Facade", "Noise")}
 MAT = dict(terrain=material("M_Gangtok_Terrain", terrain_material), built=material("M_Gangtok_Built", built_material),
            kit=material("M_Gangtok_Foliage", foliage_material), far=material("M_Gangtok_Far", far_material))
-if not ONLY_LEVEL:
+MATERIALS_ONLY = os.environ.get("GANGTOK_MATERIALS_ONLY") == "1"
+if not ONLY_LEVEL and not MATERIALS_ONLY:
     for mesh_name, mesh_info in WORLD["meshes"].items():
         triangles = import_mesh(mesh_name, mesh_info, MAT[mesh_info["kind"]])
         if mesh_info["kind"] in ("kit", "far"):
             unreal.log(f"GANGTOK {mesh_name} triangles {triangles}")
-build_level()
-unreal.log("GANGTOK import complete")
+if not MATERIALS_ONLY:
+    build_level()
+    unreal.log("GANGTOK import complete")

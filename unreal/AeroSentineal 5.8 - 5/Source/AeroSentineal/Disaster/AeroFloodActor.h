@@ -6,7 +6,6 @@
 #include "Disaster/AeroDisasterActor.h"
 #include "AeroFloodActor.generated.h"
 
-class UStaticMeshComponent;
 
 /**
  * River / floodplain inundation.
@@ -63,9 +62,6 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Flood")
 	float SurfaceCoolingCelsius = 3.0f;
 
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Flood")
-	TObjectPtr<UStaticMeshComponent> WaterSurface;
-
 	/**
 	 * Absolute height of the water surface, cm.
 	 *
@@ -86,15 +82,28 @@ public:
 	 */
 	double GetWaterSurfaceZAt(const FVector& WorldLocation) const;
 
+	/** Whether water can have run from the source to this point without climbing over higher ground. */
+	bool IsReachedByWater(const FVector& WorldLocation) const;
+
 	virtual FAeroGroundTruth GetGroundTruthAtLocation(const FVector& WorldLocation) const override;
 	virtual FAeroEnvironmentalDelta GetEnvironmentalDeltaAt(const FVector& WorldLocation) const override;
 	virtual float GetSurfaceTemperatureDeltaCAt(const FVector& WorldLocation) const override;
 
 protected:
-	virtual void ApplyDisasterState() override;
+	virtual void DrawHazard() override;
 	virtual float ComputeAffectedRadiusCm(float InSeverity) const override;
 
 private:
+	/** Work out how high the water must stand before it spills over to each point of the valley. */
+	void SurveyValley() const;
+	static constexpr int32 GridSide = 73;
+	static constexpr double GridCm = 400.0;
+	mutable TArray<float> SpillDepth;	// cm of water at the source needed to reach each grid point
+	mutable TArray<float> BedZ;
+	UPROPERTY(Transient)
+	TObjectPtr<class UProceduralMeshComponent> Water;
+	double DrawnAt = -1.0;
+
 	/** Rise of the ground per unit distance east-west and north-south around Origin; zero where it is near level. */
 	FVector2D GetBedGrade() const;
 	mutable FVector2D BedGrade = FVector2D::ZeroVector;

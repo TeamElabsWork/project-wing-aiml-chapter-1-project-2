@@ -4,7 +4,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 from aerosentinel.intelligence.unreal_dataset import (
+    FEATURE_NAMES,
     HAZARD_NAMES,
+    INPUT_NAMES,
     UnrealDatasetError,
     build_training_windows,
     load_unreal_dataset,
@@ -248,3 +250,68 @@ def test_loader_reports_invalid_sensor_json(tmp_path):
 
     with pytest.raises(UnrealDatasetError, match="broken.json"):
         load_unreal_dataset(tmp_path)
+
+
+def test_window_summaries_keep_level_range_change_and_latest_availability():
+    from aerosentinel.intelligence.risk_xgboost import summarize_windows, summary_names
+
+    window = np.zeros((1, 3, len(INPUT_NAMES)), dtype=np.float32)
+    window[0, :, 0] = [1.0, 5.0, 3.0]
+    window[0, -1, len(FEATURE_NAMES)] = 1.0
+    summary = dict(zip(summary_names(), summarize_windows(window)[0], strict=True))
+
+    rain = FEATURE_NAMES[0]
+    assert [summary[f"{rain}_{kind}"] for kind in ("last", "mean", "minimum", "maximum", "change")] == [3, 3, 1, 5, 2]
+    assert summary[f"{rain}_available"] == 1.0
+
+
+def test_xgboost_training_writes_a_loadable_model(tmp_path):
+    pytest.importorskip("xgboost")
+    from aerosentinel.intelligence.risk_xgboost import load_xgboost_predictor, train_xgboost_from_unreal
+
+    for run_id, seed in (("run-a", 7), ("run-b", 8)):
+        for seconds in range(0, 301, 5):
+            _write_sensor(tmp_path, seconds, run_id=run_id, seed=seed, phase="Developing" if seconds >= 120 else "Idle")
+        _write_timeline(tmp_path, run_id=run_id, seed=seed)
+    settings = {"window_steps": 4, "horizon_seconds": 30, "max_gap_seconds": 10, "max_staleness_seconds": 10}
+    result = train_xgboost_from_unreal(
+        data=tmp_path, output=tmp_path / "risk.json", hazards=("flood",), rounds=5, **settings
+    )
+
+    window = build_training_windows(load_unreal_dataset(tmp_path), **settings).features[0]
+    probabilities = load_xgboost_predictor(result["artifact"]).predict_proba(window)
+    assert set(probabilities) == {"flood"} and 0.0 <= probabilities["flood"] <= 1.0
+    assert Path(result["metrics"]).is_file()
+
+
+def test_earthquakes_are_accepted_but_not_forecast_and_unknown_types_are_rejected(tmp_path):
+    _write_sensor(tmp_path, 10, phase="Developing")
+    _write_timeline(tmp_path)
+    paths = [next(tmp_path.rglob("rainfall_*.json")), next(tmp_path.rglob("disaster_timeline.jsonl"))]
+    originals = [path.read_text(encoding="utf-8") for path in paths]
+    for path, text in zip(paths, originals, strict=True):
+        path.write_text(text.replace('"Flood"', '"Earthquake"'), encoding="utf-8")
+
+    dataset = load_unreal_dataset(tmp_path)
+    assert dataset.records[0].active_hazards == frozenset()
+    assert not dataset.timeline
+
+    for path, text in zip(paths, originals, strict=True):
+        path.write_text(text.replace('"Flood"', '"Meteor"'), encoding="utf-8")
+        with pytest.raises(UnrealDatasetError):
+            load_unreal_dataset(tmp_path)
+        path.write_text(text, encoding="utf-8")
+
+
+def test_a_stronger_overlapping_hazard_does_not_hide_an_active_one(tmp_path):
+    _write_sensor(tmp_path, 10)
+    path = next(tmp_path.rglob("rainfall_*.json"))
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["ground_truth"] = {
+        "disaster_type": "Earthquake", "disaster_phase": "Peak",
+        "instances": [{"disaster_type": "Earthquake", "disaster_phase": "Peak"},
+                      {"disaster_type": "ForestFire", "disaster_phase": "Developing"}],
+    }
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert load_unreal_dataset(tmp_path).records[0].active_hazards == {"fire"}

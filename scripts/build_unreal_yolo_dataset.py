@@ -17,9 +17,27 @@ import sys
 from pathlib import Path
 
 
-def is_validation_run(run_id: str, fraction: float) -> bool:
-    digest = hashlib.sha256(run_id.encode("utf-8")).digest()
-    return int.from_bytes(digest[:8], "big") / 2**64 < fraction
+def _split_position(run_id: str) -> float:
+    return int.from_bytes(hashlib.sha256(run_id.encode("utf-8")).digest()[:8], "big") / 2**64
+
+
+def validation_runs(run_ids: list[str], fraction: float) -> set[str]:
+    """A repeatable choice of ``fraction`` of the runs, leaving at least one run on each side if possible."""
+    count = round(len(run_ids) * fraction)
+    if len(run_ids) > 1 and 0.0 < fraction < 1.0:
+        count = min(max(count, 1), len(run_ids) - 1)
+    return set(sorted(run_ids, key=_split_position)[:count])
+
+
+def clear_previous_build(out_dir: Path) -> None:
+    """Remove an earlier build, so no run stays behind in the split it has since left."""
+    if not out_dir.exists() or not any(out_dir.iterdir()):
+        return
+    marker = out_dir / "dataset.yaml"
+    if not marker.is_file() or not marker.read_text(encoding="utf-8").startswith("# scenario_engine_version:"):
+        raise ValueError(f"output directory holds files this script did not make: {out_dir}")
+    for name in ("images", "labels"):
+        shutil.rmtree(out_dir / name, ignore_errors=True)
 
 
 def read_taxonomy(manifest_path: Path, run_id: str) -> tuple[str, str, list[str]]:
@@ -73,7 +91,7 @@ def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: floa
     scenario_engine_version: str | None = None
     taxonomy_version: str | None = None
     classes: list[str] | None = None
-    run_inputs: list[tuple[Path, list[Path], str]] = []
+    run_inputs: list[tuple[Path, list[Path]]] = []
 
     for drone_dir in sorted(path for path in sensor_root.iterdir() if path.is_dir()):
         for run_dir in sorted(path for path in drone_dir.iterdir() if path.is_dir()):
@@ -93,10 +111,26 @@ def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: floa
             ):
                 raise ValueError(f"{manifest_path}: scenario or label taxonomy differs from other runs")
 
-            split = "val" if is_validation_run(run_dir.name, val_fraction) else "train"
-            run_inputs.append((run_dir, frames, split))
+            run_inputs.append((run_dir, frames))
 
-    for run_dir, frames, split in run_inputs:
+    if scenario_engine_version is None or taxonomy_version is None or classes is None:
+        raise ValueError(f"no labelled {sensor} frames found under {sensor_root}")
+    clear_previous_build(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    names = "\n".join(f"  {index}: {json.dumps(name)}" for index, name in enumerate(classes))
+    yaml = (
+        f"# scenario_engine_version: {json.dumps(scenario_engine_version)}\n"
+        f"# label_taxonomy_version: {json.dumps(taxonomy_version)}\n"
+        f"path: {json.dumps(out_dir.as_posix())}\n"
+        "train: images/train\n"
+        "val: images/val\n"
+        f"names:\n{names}\n"
+    )
+    (out_dir / "dataset.yaml").write_text(yaml, encoding="utf-8")
+
+    chosen = validation_runs(sorted({run_dir.name for run_dir, _ in run_inputs}), val_fraction)
+    for run_dir, frames in run_inputs:
+        split = "val" if run_dir.name in chosen else "train"
         for frame in frames:
             label = frame.with_suffix(".txt")
             if not label.is_file():
@@ -115,21 +149,8 @@ def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: floa
             shutil.copy2(label, label_dir / f"{Path(output_name).stem}.txt")
             counts[split] += 1
 
-    if (scenario_engine_version is None or taxonomy_version is None or classes is None
-            or counts["train"] + counts["val"] == 0):
+    if counts["train"] + counts["val"] == 0:
         raise ValueError(f"no labelled {sensor} frames found under {sensor_root}")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    names = "\n".join(f"  {index}: {json.dumps(name)}" for index, name in enumerate(classes))
-    yaml = (
-        f"# scenario_engine_version: {json.dumps(scenario_engine_version)}\n"
-        f"# label_taxonomy_version: {json.dumps(taxonomy_version)}\n"
-        f"path: {json.dumps(out_dir.as_posix())}\n"
-        "train: images/train\n"
-        "val: images/val\n"
-        f"names:\n{names}\n"
-    )
-    (out_dir / "dataset.yaml").write_text(yaml, encoding="utf-8")
 
     print(
         f"train {counts['train']} frames / {len(split_runs['train'])} runs, "

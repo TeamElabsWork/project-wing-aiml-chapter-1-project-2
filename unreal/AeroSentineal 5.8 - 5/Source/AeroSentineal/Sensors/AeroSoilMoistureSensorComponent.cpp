@@ -9,6 +9,7 @@
 #include "Sensors/AeroRecordWriter.h"
 #include "World/AeroWeatherDirector.h"
 #include "World/AeroHighlandLandscape.h"
+#include "World/AeroLivingWorldSubsystem.h"
 
 namespace
 {
@@ -50,7 +51,9 @@ void UAeroSoilMoistureSensorComponent::CaptureSample(double SimulationSeconds)
 	double StoredMm = 0, Wetness = 0;
 	const auto* Hills = AAeroHighlandLandscape::ForWorld(GetWorld());
 	const bool bRetained = Hills && Hills->SampleSurfaceWater(GetComponentLocation(), bGully, StoredMm, Wetness);
-	const float RainContribution = bRetained ? (1 - DrySoilFraction) * Wetness : RainfallMmPerHour * RainSaturationGainPerMm;
+	float RainContribution = bRetained ? (1 - DrySoilFraction) * Wetness : RainfallMmPerHour * RainSaturationGainPerMm;
+	const auto* Living = GetWorld() ? GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>() : nullptr;
+	if (Living && Living->IsRunning()) RainContribution = (1 - DrySoilFraction) * Living->GetGroundState().Soil;
 	const float GroundTruthMoisture = FMath::Clamp(
 		DrySoilFraction + RainContribution + FloodContribution * 0.5f,
 		0.0f, 1.0f);

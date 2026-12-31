@@ -6,7 +6,6 @@
 #include "Disaster/AeroDisasterActor.h"
 #include "AeroStructureActor.generated.h"
 
-class UStaticMeshComponent;
 
 /**
  * Structural damage to one building, stepping through EAeroDamageState.
@@ -24,7 +23,7 @@ class AEROSENTINEAL_API AAeroStructureActor : public AAeroDisasterActor
 public:
 	AAeroStructureActor();
 
-	/** Building extents, cm. The mesh is an engine cube scaled to this. */
+	/** Building extents, cm. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Structure")
 	FVector StructureExtentCm = FVector(1200.0f, 900.0f, 800.0f);
 
@@ -43,8 +42,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Structure")
 	float PeakVisibilityLossFraction = 0.25f;
 
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Aero|Disaster|Structure")
-	TObjectPtr<UStaticMeshComponent> StructureMesh;
+	/** Storeys of the building. The lowest gives way first and the rest come down on it. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Disaster|Structure", meta = (ClampMin = "1", ClampMax = "8"))
+	int32 Storeys = 3;
 
 	/** Live damage classification, derived from the life-cycle severity. */
 	UPROPERTY(BlueprintReadOnly, Category = "Aero|Disaster|Structure")
@@ -58,4 +58,14 @@ public:
 
 protected:
 	virtual void ApplyDisasterState() override;
+	virtual void DrawHazard() override;
+
+private:
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Parts;
+	UPROPERTY(Transient)
+	TObjectPtr<class UInstancedStaticMeshComponent> Dust;
+	/** Where each piece of rubble comes to rest. */
+	TArray<FVector> Rubble;
+	float DrawnSeverity = -1.0f;
 };
