@@ -44,13 +44,7 @@ AAeroDronePawn* UAeroTcpSubsystem::FindDrone() const
         }
     }
 
-    // Fallback: find the first available drone in the world.
-    for (TActorIterator<AAeroDronePawn> It(World); It; ++It)
-    {
-        return *It;
-    }
-
-    return nullptr;
+    return AAeroDronePawn::FindPrimary(World);
 }
 
 // ------------------------------------------------------------

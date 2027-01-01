@@ -66,6 +66,33 @@ def test_a_living_world_is_requested_and_its_state_is_passed_on(tmp_path, monkey
     assert "living" not in sent  # flight training keeps its fixed worlds
 
 
+def test_other_drones_get_their_own_commands_and_report_their_own_state(tmp_path, monkeypatch):
+    bridge, sent, launched = UnrealAgentBridge(tmp_path, free_flight=True), {}, 2
+
+    def answer(action, _expires=None):
+        sent.clear()
+        sent.update(action)
+        drone = {"state": 0, "episode_seconds": 0.0, "goal_radius_cm": 500.0, "vel": [0.0] * 3, "yaw": 0.0, "obs": [0.0] * 21,
+                 "reward": 0.0, "terminated": False, "truncated": False, "crashed": False, "battery_pct": 90.0}
+        return unreal_bridge._parse_observation({
+            **drone, "session": action["session"], "step": action["step"], "step_duration_seconds": 0.1, "pos": [0.0] * 3,
+            "sensors": {"pm25": 9.0}, "hazards": [{"id": "a"}],
+            "fleet": [{**drone, "pos": [n, 0.0, 0.0], "crashed": n == 1, "sensors": {"pm25": n}} for n in range(1, launched + 1)],
+        })
+
+    monkeypatch.setattr(bridge, "_exchange", answer)
+    first, second = bridge.reset(seed=3, living=True, drones=3).fleet
+    assert sent["drones"] == 3 and (first.crashed, second.crashed) == (True, False)
+    assert second.position == (2.0, 0.0, 0.0) and second.world == {"sensors": {"pm25": 2}, "hazards": [{"id": "a"}]}
+    bridge.step(1.0, 0.0, 0.0, fleet=[(2.0, 0.0, 0.0, 0.0), (3.0, 0.0, 0.0, 5.0)])
+    assert sent["fleet"] == [[2.0, 0.0, 0.0, 0.0], [3.0, 0.0, 0.0, 5.0]]
+    assert not bridge.done  # another drone's crash does not end the episode
+    with pytest.raises(ValueError, match="velocity magnitude"):
+        bridge.step(0.0, 0.0, 0.0, fleet=[(9_000.0, 0.0, 0.0, 0.0)])
+    with pytest.raises(ValueError, match="3 of the 5 drones"):
+        bridge.reset(seed=3, living=True, drones=5)
+
+
 def test_unreal_bridge_exchanges_session_scoped_actions_and_observations(tmp_path):
     stopped = threading.Event()
     peer = threading.Thread(target=_run_fake_unreal, args=(tmp_path, stopped), daemon=True)

@@ -2,7 +2,7 @@
 """Build a YOLO dataset from run-scoped Unreal images and labels.
 
 Usage: python scripts/build_unreal_yolo_dataset.py <Simulation/Datasets> <out_dir>
-       [--sensor RGB|Thermal] [--val-fraction 0.2]
+       [--sensor RGB|Thermal] [--val-fraction 0.2] [--train-empty-share 0.25]
 
 Entire scenario runs are assigned to one split so adjacent frames cannot leak between
 training and validation. Empty label files are retained as verified negatives.
@@ -16,17 +16,36 @@ import shutil
 import sys
 from pathlib import Path
 
+import numpy as np
+from aerosentinel.intelligence.unreal_dataset import balanced_holdout
 
-def _split_position(run_id: str) -> float:
-    return int.from_bytes(hashlib.sha256(run_id.encode("utf-8")).digest()[:8], "big") / 2**64
+
+def validation_runs(boxes: dict[str, list[int]], fraction: float) -> set[str]:
+    """A repeatable choice of ``fraction`` of the runs, given how many boxes of each class every run has.
+
+    At least one run stays on each side if possible, and so does every class that two runs or more show.
+    """
+    run_ids = sorted(boxes)
+    if len(run_ids) < 2 or not 0.0 < fraction < 1.0:
+        return set(run_ids[: round(len(run_ids) * fraction)])
+    chosen = balanced_holdout(np.array([boxes[run] for run in run_ids], dtype=float), fraction, np.random.default_rng(42))
+    return {run_ids[i] for i in chosen}
 
 
-def validation_runs(run_ids: list[str], fraction: float) -> set[str]:
-    """A repeatable choice of ``fraction`` of the runs, leaving at least one run on each side if possible."""
-    count = round(len(run_ids) * fraction)
-    if len(run_ids) > 1 and 0.0 < fraction < 1.0:
-        count = min(max(count, 1), len(run_ids) - 1)
-    return set(sorted(run_ids, key=_split_position)[:count])
+def _box_classes(frame: Path) -> list[int]:
+    label = frame.with_suffix(".txt")
+    return [int(line.split()[0]) for line in label.read_text(encoding="utf-8").splitlines() if line.strip()] if label.is_file() else []
+
+
+def thinned(frames: list[Path], empty_share: float) -> list[Path]:
+    """All frames with a hazard, plus evenly spread empty ones up to ``empty_share`` of the result."""
+    empty = [frame for frame in frames if not _box_classes(frame)]
+    wanted = round((len(frames) - len(empty)) * empty_share / (1.0 - empty_share))
+    if wanted >= len(empty):
+        return frames
+    hidden = set(empty)
+    kept = {empty[i * len(empty) // wanted] for i in range(wanted)}
+    return [frame for frame in frames if frame in kept or frame not in hidden]
 
 
 def clear_previous_build(out_dir: Path) -> None:
@@ -74,7 +93,9 @@ def read_taxonomy(manifest_path: Path, run_id: str) -> tuple[str, str, list[str]
     return engine_version, version, [indexed[index] for index in range(len(indexed))]
 
 
-def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: float) -> dict[str, int]:
+def build_dataset(
+    datasets: Path, out_dir: Path, sensor: str, val_fraction: float, train_empty_share: float | None = None
+) -> dict[str, int]:
     datasets = datasets.resolve()
     out_dir = out_dir.resolve()
     if not datasets.is_dir():
@@ -95,7 +116,7 @@ def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: floa
 
     for drone_dir in sorted(path for path in sensor_root.iterdir() if path.is_dir()):
         for run_dir in sorted(path for path in drone_dir.iterdir() if path.is_dir()):
-            frames = sorted(path for path in run_dir.glob("*.png") if not path.stem.endswith("_radiometric"))
+            frames = sorted(path for path in run_dir.glob("*.png") if not path.stem.endswith(("_radiometric", "_mask")))
             if not frames:
                 continue
 
@@ -128,9 +149,17 @@ def build_dataset(datasets: Path, out_dir: Path, sensor: str, val_fraction: floa
     )
     (out_dir / "dataset.yaml").write_text(yaml, encoding="utf-8")
 
-    chosen = validation_runs(sorted({run_dir.name for run_dir, _ in run_inputs}), val_fraction)
+    boxes = {run_dir.name: [1] + [0] * len(classes) for run_dir, _ in run_inputs}
+    for run_dir, frames in run_inputs:
+        for index in (index for frame in frames for index in _box_classes(frame)):
+            boxes[run_dir.name][1 + index] += 1
+    chosen = validation_runs(boxes, val_fraction)
+    training = [frame for run_dir, frames in run_inputs if run_dir.name not in chosen for frame in frames]
+    used = set(training if train_empty_share is None else thinned(training, train_empty_share))
     for run_dir, frames in run_inputs:
         split = "val" if run_dir.name in chosen else "train"
+        if split == "train":
+            frames = [frame for frame in frames if frame in used]
         for frame in frames:
             label = frame.with_suffix(".txt")
             if not label.is_file():
@@ -168,11 +197,16 @@ def main() -> int:
     parser.add_argument("out", type=Path)
     parser.add_argument("--sensor", choices=("RGB", "Thermal"), default="RGB")
     parser.add_argument("--val-fraction", type=float, default=0.2)
+    parser.add_argument("--train-empty-share", type=float,
+                        help="keep only enough frames without a hazard to make up this share of the training "
+                             "frames; the validation frames are never thinned")
     args = parser.parse_args()
+    if args.train_empty_share is not None and not 0.0 <= args.train_empty_share < 1.0:
+        parser.error("--train-empty-share must be at least 0 and below 1")
     if not 0.0 <= args.val_fraction <= 1.0:
         parser.error("--val-fraction must be between 0 and 1")
     try:
-        build_dataset(args.datasets, args.out, args.sensor, args.val_fraction)
+        build_dataset(args.datasets, args.out, args.sensor, args.val_fraction, args.train_empty_share)
     except ValueError as exc:
         parser.error(str(exc))
     return 0

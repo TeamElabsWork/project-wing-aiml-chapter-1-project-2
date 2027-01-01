@@ -84,6 +84,18 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Aero|Drone")
 	FVector GetHomeLocation() const { return HomeLocation; }
 
+	/** 0 for the dock's own drone. The agent bridge numbers the others it launches alongside it. */
+	int32 FleetIndex = 0;
+
+	/** The name this drone's recordings are filed under. */
+	FString GetDroneId() const;
+
+	/** The dock's own drone, however many others are flying. */
+	static AAeroDronePawn* FindPrimary(const UWorld* World);
+
+	/** Height of whatever stands highest at this XY: ground, canopy or roof. */
+	bool FindSurface(const FVector& Position, double& OutZ) const;
+
 	// ---------------------------------------------------------------- tuning
 
 	/** Horizontal cruise speed, cm/s. */
@@ -574,9 +586,6 @@ protected:
 
 	/** Step towards Target at Speed, then face the direction of travel. */
 	void MoveTowards(const FVector& Target, float Speed, float DeltaSeconds);
-
-	/** Height of whatever stands highest at this XY: ground, canopy or roof. */
-	bool FindSurface(const FVector& Position, double& OutZ) const;
 
 	/** Build a square patrol loop around HomeLocation at PatrolRadius. */
 	void BuildDefaultPatrolLoop();

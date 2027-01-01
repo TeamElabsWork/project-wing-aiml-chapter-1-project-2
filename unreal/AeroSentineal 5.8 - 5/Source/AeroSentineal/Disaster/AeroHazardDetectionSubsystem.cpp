@@ -112,7 +112,7 @@ AAeroDronePawn* UAeroHazardDetectionSubsystem::ResolveDrone() const
 	}
 
 	const UWorld* World = GetWorld();
-	return World ? Cast<AAeroDronePawn>(UGameplayStatics::GetActorOfClass(World, AAeroDronePawn::StaticClass())) : nullptr;
+	return AAeroDronePawn::FindPrimary(World);
 }
 
 void UAeroHazardDetectionSubsystem::SetDetectionEnabled(EAeroDisasterType Type, bool bEnabled)

@@ -28,10 +28,37 @@ Results are in `runs/flight/`: `main.pt` (final policy), `main-best.pt` (highest
 flights), `main-checkpoints/`, `main.monitor.csv` (one row per flight) and `main.metrics.json` (the evaluation).
 
 The `data` command flies a scripted pilot over the hazards of 20 seeded scenarios. Run it again to finish
-an interrupted dataset, or with `-FirstSeed 21` to add 20 more. It stops before the drive has less than 3 GB free.
+an interrupted dataset, or with `-FirstSeed 21` to add 20 more (`-FirstSeed 201` with `-Images`, which
+chooses its 20 from 200 worlds). It stops before the drive has less than 3 GB free.
+
+`detect` can be continued after Ctrl+C or a shutdown with `-Resume`; it goes on from the last finished epoch. A
+finished detector is never overwritten. To train another on the same recordings, use `-Name second -DataName main`.
 
 If Unreal Engine 5.8 is not found, add `-Engine "D:\UE_5.8"`. After changing C++ code, rebuild the project
 before training. Close the Unreal Editor if memory is short: each simulation needs about 2 GB without images.
+
+## Several drones
+
+The simulation can put a docking station in each of the five named regions (Village, Forest, RiverFloodplain, Hilly,
+Industrial), each with its own drone. The Village has the original station and drone, `DRN-001`; the others are
+`DRN-001-2` to `DRN-001-5`. A station stands on the most level open ground near the middle of its region, clear of
+trees, buildings, roads and streams. A drone stays within 800 m of its station along each axis, so it leaves hazards
+beyond that to the others.
+
+- **Press Play** in the level and all five drones take off and patrol their regions by themselves. The four extra drones
+  record sensor values but no pictures, to keep the frame rate up. Set `Stations In Other Regions` on the level's
+  docking station to 0-4 to have fewer.
+- **Record with several** by adding `-Drones 2` to `-Drones 5` to `data`. They fly in the same world at the same time,
+  each with a pilot of its own. If the first one crashes or its battery runs out, the scenario ends; another drone just
+  stops, and the rest fly on.
+- **When a trainer or the dashboard takes control**, the extra stations are removed, except those that `-Drones` asked for.
+
+Each drone's records are filed under its own ID. For the risk models each drone is a separate series of readings. All
+the drones of one scenario are held out together, so more drones give more readings but not more independent scenarios.
+Without pictures, five drones recorded about 1.9 times as many readings per minute as one on a laptop.
+
+In Python, `UnrealAgentBridge.reset(drones=3)` starts them, `observation.fleet` holds the state of the other two, and
+`step(..., fleet=[...])` takes one command for each of them.
 
 ## The living world
 
@@ -63,7 +90,7 @@ reports, for disasters that nobody reported and for crashes. The trained flight 
 
 Training takes place in a fast copy of 4,000 planned worlds, because millions of decisions would take weeks in Unreal.
 There the camera detector is imitated, with misses, wrong types and lookalikes. `patrol-test` then flies the agent in
-the real simulation, through 20 worlds it has not seen, against a fixed search pattern with a fixed reporting rule.
+the real simulation, through 50 worlds it has not seen, against a fixed search pattern with a fixed reporting rule.
 Its camera sightings are still imitated there, so the result does not show how well it works with the real detector.
 
 Results are in `runs/patrol/`: `main.pt`, `main.metrics.json` (training) and `main.exam.json` (test).
@@ -106,26 +133,57 @@ The lead is clear over 1,000 worlds; 40 are too few to prove it in Unreal. The a
 disasters: one drone sees little of the area in 15 minutes. It is one run with one training seed, and the camera
 sightings were imitated.
 
-Risk LSTM, 12 recorded scenarios (1,605 windows, 248 of them held out): it trains and saves, but it is far from
-reliable. At 0.5, precision/recall was 0.54/0.38 for flood, 0.88/1.00 for fire, 0.36/1.00 for landslide and
-0.16/1.00 for structural damage, the last on only 5 examples. Record more scenarios before judging it.
+Risk LSTM, 79 scenarios recorded in the living world. The 40 newest were chosen for their floods, landslides and
+structural damage. Precision and recall are at a cut-off of 0.5. The ranking score (area under the ROC curve; 0.5 is
+guessing, 1.0 perfect) says how well it orders dangerous above safe moments. The averages come from five different
+choices of held-out scenarios; "before" was trained without the 40 new scenarios and tested on the same held-out ones:
 
-XGBoost on the same windows and split did worse: 0.56/0.13 for flood, 0/0 for fire, 0.43/0.13 for landslide and
-0.25/0.20 for structural damage.
+| Hazard | Saved model: precision / recall | Average precision / recall | Ranking score before | Ranking score now |
+|---|---|---|---|---|
+| Flood | 0.22 / 0.92 | 0.20 / 0.93 | 0.82 | 0.84 |
+| Fire | 0 / 0 | 0.11 / 0.77 | 0.79 | 0.81 |
+| Landslide | 0.18 / 0.83 | 0.20 / 0.77 | 0.66 | 0.66 |
+| Structural damage | 0.10 / 0.82 | 0.07 / 0.41 | 0.46 | 0.54 |
 
-YOLO detector, 6 recorded scenarios (600 training and 120 held-out frames, 15 epochs, 47 minutes on a laptop CPU):
-mAP50 0.18 overall; fire 0.36, earthquake 0.31, structural damage 0.16, landslide 0.07, flood 0.03. It was still
-improving when it stopped. Record more scenarios and train for longer before using it. The app has no earthquake
-hazard, so it ignores that class. Training starts from the local synthetic model and sends no usage statistics.
+The new recordings helped little. The model orders flood and fire danger well but warns far too often, so do not read its
+output as a probability: its Brier scores are worse than always answering the average rate. Landslides are weak, and
+structural damage is close to guessing: it follows earthquakes, which come unannounced. Fire is rare (13 of the 79
+scenarios), so its figures depend on which scenarios are held out; the saved model missed every fire in its own. The best
+epoch was picked on the held-out scenarios, so these figures are slightly flattering.
 
-- **The risk and detector results above are from before the living world.** Their recordings show the old visuals
-  and hazards at random times. Record new scenarios under a new name
-  (`data -Name living`, then `risk -Name living`) and train both again before using them.
+XGBoost on the saved model's split: precision/recall 0.39/0.44 for flood, 0/0 for fire, 0.11/0.12 for landslide and
+0.27/0.27 for structural damage. It gives fewer false warnings and misses more.
+
+YOLO detector, 30 scenarios recorded in the living world (1,233 training frames from 24 of them, 720 held-out frames from
+the other 6, 30 epochs, 2 hours 25 minutes on a laptop CPU): mAP50 0.20 overall.
+
+| Class | mAP50 | Held-out boxes (scenarios) |
+|---|---|---|
+| Forest fire | 0.49 | 26 (1) |
+| Landslide | 0.49 | 69 (5) |
+| Earthquake | 0.29 | 52 (4) |
+| Storm damage | 0.05 | 43 (3) |
+| Structural damage | 0.03 | 31 (2) |
+| Flood | 0.01 | 18 (4) |
+| Avalanche | 0.00 | 12 (1) |
+
+At 25 % confidence it named the right type in 67 of the 199 held-out pictures that show a hazard, and raised an alarm on
+32 of the 521 that show none. On the same pictures the detector trained before the living world reached mAP50 0.01
+over its five classes, against 0.26 for this one. Fire and avalanche are judged on one scenario each, and the best
+epoch was picked on these pictures. The app has no earthquake, storm damage or avalanche hazard, so it ignores
+those classes. Training starts from the local synthetic model and sends no usage statistics.
+
 - **Risk data.** The drone visits the sites of coming disasters and some quiet places, one at a time. Earthquakes,
-  storm damage and avalanches are left out, because the risk model does not forecast them.
-- **Detector data.** A box surrounds the parts of a hazard the camera can see, found by comparing its meshes with
-  the scene depth. Hidden hazards stay in the JSON record, marked `occluded`, but are not labels. Labels are
-  version `aero.labels/4`; the dataset builder refuses to mix them with older recordings.
+  storm damage and avalanches are left out, because the risk model does not forecast them. Readings taken outside the
+  map's named zones are used too; the LSTM's metrics file counts them as `records_outside_zones`.
+- **Detector data.** The camera pilot flies to active disasters, the least photographed first, and sometimes to a quiet
+  place. A box surrounds the parts of a hazard the camera can see, found by comparing its meshes with the scene depth.
+  Hazards that are hidden, or less than 15 % visible within the picture, stay in the JSON record, marked `occluded`, but
+  are not labels. Labels are version `aero.labels/4`; the dataset builder refuses to mix them with older recordings.
+- **Empty pictures.** About two thirds of the recorded pictures show no labelled hazard. `detect` keeps enough of them to
+  make up a quarter of the training pictures (`--train-empty-share 0.25`); the held-out pictures are left as recorded.
+- **Held-out scenarios** are whole scenarios, chosen so that every hazard is shared as evenly as possible between
+  training and testing.
 - **Hazards are animated but not photographic**: flowing muddy water, a fire front with smoke and burnt ground,
   sliding rock, cracks, collapsing walls, fallen trees and powder snow. A detector trained on them will not recognise
   real disasters reliably. There is no smoke class.

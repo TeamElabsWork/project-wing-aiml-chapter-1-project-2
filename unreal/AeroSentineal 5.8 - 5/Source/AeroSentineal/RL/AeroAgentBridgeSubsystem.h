@@ -47,6 +47,9 @@ class AEROSENTINEAL_API UAeroAgentBridgeSubsystem : public UWorldSubsystem
 	GENERATED_BODY()
 
 public:
+	/** True while a trainer or the dashboard flies the drone. */
+	bool IsInControl() const { return !OwnerToken.IsEmpty(); }
+
 	virtual void Initialize(FSubsystemCollectionBase& Collection) override;
 	virtual void Deinitialize() override;
 
@@ -92,6 +95,17 @@ protected:
 	FString TrainerAction;
 
 	AAeroDronePawn* ResolveDrone();
+
+	/**
+	 * Several drones in one world: a training reset with "drones": N starts N - 1 more beside the dock's own,
+	 * each from a docking station in a region of its own. A step then carries "fleet": [[vx, vy, vz, yaw_rate], ...], and the
+	 * observation a "fleet" of the same length, whose entries have the same fields as the observation itself.
+	 */
+	void LaunchFleet(int32 Drones);
+	void DismissFleet();
+
+	UPROPERTY()
+	TArray<TObjectPtr<AAeroDronePawn>> Fleet;
 
 	void WriteObservation(int32 Step, const FString& Error = FString());
 	void WriteHeartbeat(AAeroDronePawn& Drone);

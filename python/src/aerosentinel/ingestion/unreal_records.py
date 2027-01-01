@@ -82,7 +82,10 @@ def observation_from_record(
         raise ValueError(f"{record_path}: missing utc_iso timestamp")
     sensor_block = record.get(block_name)
 
-    digest = hashlib.sha256(f"{run_id}|{sensor_name}|{sample_index}".encode()).hexdigest()[:20]
+    # Drones of one run number their samples alike. The first drone keeps the IDs it had when it was the only one.
+    drone = str(record.get("drone_id") or "DRN-001")
+    source = sensor_name if drone == "DRN-001" else f"{drone}|{sensor_name}"
+    digest = hashlib.sha256(f"{run_id}|{source}|{sample_index}".encode()).hexdigest()[:20]
     image_path = frame_path(record, record_path)
     image_uri = image_path.as_uri() if image_path is not None else None
 

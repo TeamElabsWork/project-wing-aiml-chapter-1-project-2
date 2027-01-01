@@ -56,6 +56,9 @@ namespace
 		const int64 TimeKey = FMath::RoundToInt64(SimulationSeconds * 100.0);
 		uint32 Seed = HashCombine(GetTypeHash(GetNoiseScenarioSeed(Sensor)), GetTypeHash(SampleIndex));
 		Seed = HashCombine(Seed, GetTypeHash(TimeKey));
+		// Drones that fly together take their samples at the same moments, but not with the same errors.
+		const AAeroDronePawn* Drone = Sensor ? Cast<AAeroDronePawn>(Sensor->GetOwner()) : nullptr;
+		if (Drone && Drone->FleetIndex > 0) Seed = HashCombine(Seed, GetTypeHash(Drone->FleetIndex));
 		return HashCombine(Seed, GetTypeHash(ChannelSalt));
 	}
 
@@ -136,7 +139,8 @@ namespace AeroRecord
 	{
 		const UAeroSimSettings* Settings = GetDefault<UAeroSimSettings>();
 		const FString SensorName = Sensor ? Sensor->SensorName : TEXT("Sensor");
-		const FString DroneId = Settings ? Settings->DroneId : TEXT("DRN-001");
+		const AAeroDronePawn* Drone = Sensor ? Cast<AAeroDronePawn>(Sensor->GetOwner()) : nullptr;
+		const FString DroneId = Drone ? Drone->GetDroneId() : Settings->DroneId;
 		const FString Root = Settings ? Settings->GetAbsoluteDatasetRoot() : FPaths::ProjectDir();
 		const UWorld* World = Sensor ? Sensor->GetWorld() : nullptr;
 		const UAeroDisasterSubsystem* Disasters = World
@@ -221,7 +225,7 @@ namespace AeroRecord
 		TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 		Root->SetStringField(TEXT("schema"), TEXT("aero.sensor_record/1"));
 		Root->SetStringField(TEXT("scenario_engine_version"), AeroDataset::GetScenarioEngineVersion());
-		Root->SetStringField(TEXT("drone_id"), Settings ? Settings->DroneId : TEXT("DRN-001"));
+		Root->SetStringField(TEXT("drone_id"), Drone ? Drone->GetDroneId() : Settings->DroneId);
 		Root->SetStringField(TEXT("sensor"), Sensor ? Sensor->SensorName : TEXT("Unknown"));
 		Root->SetNumberField(TEXT("skipped_captures_total"), Sensor ? Sensor->SkippedCaptureCount : 0);
 		Root->SetNumberField(TEXT("sample_index"), Sensor ? Sensor->SampleCount : -1);

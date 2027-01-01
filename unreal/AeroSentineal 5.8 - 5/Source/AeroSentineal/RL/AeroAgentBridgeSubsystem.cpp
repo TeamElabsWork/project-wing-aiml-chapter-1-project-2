@@ -8,6 +8,7 @@
 #include "Core/AeroSimSettings.h"
 #include "Drone/AeroBatteryComponent.h"
 #include "Core/AeroSimClockSubsystem.h"
+#include "Drone/AeroDockingStation.h"
 #include "Drone/AeroDronePawn.h"
 #include "Disaster/AeroDisasterSubsystem.h"
 #include "Dom/JsonObject.h"
@@ -303,10 +304,27 @@ AAeroDronePawn* UAeroAgentBridgeSubsystem::ResolveDrone()
 		return nullptr;
 	}
 
-	AAeroDronePawn* Drone = Cast<AAeroDronePawn>(
-		UGameplayStatics::GetActorOfClass(World, AAeroDronePawn::StaticClass()));
+	AAeroDronePawn* Drone = AAeroDronePawn::FindPrimary(World);
 	CachedDrone = Drone;
 	return Drone;
+}
+
+void UAeroAgentBridgeSubsystem::DismissFleet()
+{
+	Fleet.Reset();
+	AAeroDockingStation::RemoveFromRegions(*GetWorld());
+}
+
+void UAeroAgentBridgeSubsystem::LaunchFleet(int32 Drones)
+{
+	DismissFleet();
+	for (const AAeroDockingStation* Station : AAeroDockingStation::PlaceInRegions(*GetWorld(), Drones - 1))
+	{
+		AAeroDronePawn* Member = Station->DockedDrone;
+		Fleet.Add(Member);
+		Member->ResetEpisodeWithScenarioSeed(INDEX_NONE, false);
+		Member->SetExternalControlActive(true);
+	}
 }
 
 void UAeroAgentBridgeSubsystem::OpenTrainerPort()
@@ -626,6 +644,7 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 				WriteObservation(0, Reason.IsEmpty() ? TEXT("Scenario could not be applied") : Reason);
 				return;
 			}
+			DismissFleet();
 			Drone->ResetEpisodeWithScenarioSeed(INDEX_NONE, false);
 			ConfigureScenarioInputs(**Scenario, *Drone, UnsupportedScenarioParameters);
 			if (bManaged)
@@ -664,6 +683,9 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 			if (Disasters) Disasters->SetLivingWorld(bLiving);
 			if (auto* Living = GetWorld()->GetSubsystem<UAeroLivingWorldSubsystem>()) Living->SetHorizon(Horizon > 0.0 ? FMath::Clamp(Horizon, 60.0, 7200.0) : 0.0);
 			Drone->ResetEpisodeWithScenarioSeed(ScenarioSeed);
+			int32 Drones = 1;
+			Action->TryGetNumberField(TEXT("drones"), Drones);
+			LaunchFleet(Drones);
 			const TArray<TSharedPtr<FJsonValue>>* Range = nullptr;
 			if (Action->TryGetArrayField(TEXT("plan_seeds"), Range) && Range->Num() == 2)
 			{
@@ -749,6 +771,21 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		Drone->SetExternalControlActive(true);
 		if (bNavigate) Drone->ApplyNavigationTarget(Target, static_cast<float>(NavigationSpeed));
 		else Drone->ApplyFlightCommand(BodyVelocity, static_cast<float>(YawRate));
+		const TArray<TSharedPtr<FJsonValue>>* Commands = nullptr;
+		Action->TryGetArrayField(TEXT("fleet"), Commands);
+		for (int32 Index = 0; Index < Fleet.Num(); ++Index)
+		{
+			double Wish[4] = {};	// a drone without a valid command holds still
+			const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+			if (Commands && Commands->IsValidIndex(Index) && (*Commands)[Index]->TryGetArray(Values) && Values->Num() == 4)
+			{
+				for (int32 Axis = 0; Axis < 4; ++Axis)
+				{
+					if (!(*Values)[Axis]->TryGetNumber(Wish[Axis]) || !FMath::IsFinite(Wish[Axis])) Wish[Axis] = 0.0;
+				}
+			}
+			if (IsValid(Fleet[Index])) Fleet[Index]->ApplyFlightCommand(FVector(Wish[0], Wish[1], Wish[2]), static_cast<float>(Wish[3]));
+		}
 
 		StepIndex = RequestedStep;
 		LastActionPayload = RawJson;
@@ -756,6 +793,16 @@ void UAeroAgentBridgeSubsystem::PollBridge()
 		bTargetReached = bNavigate && Drone->HasReached(Target);
 		Drone->ClearFlightCommand();
 		Drone->ComputeStepReward();
+		for (AAeroDronePawn* Member : Fleet)
+		{
+			if (!IsValid(Member)) continue;
+			Member->ClearFlightCommand();
+			Member->ComputeStepReward();
+			if (!Member->HasCrashed()) continue;
+			// The others fly on. A wreck must not go on recording from the ground.
+			TInlineComponentArray<UAeroSensorComponent*> Components(Member);
+			for (UAeroSensorComponent* Sensor : Components) Sensor->SetSensorEnabled(false);
+		}
 		LastExchangeRealSeconds = FPlatformTime::Seconds();
 		LastExchangeUtc = FDateTime::UtcNow();
 		bool bStop = false;
@@ -810,6 +857,7 @@ void UAeroAgentBridgeSubsystem::WriteHeartbeat(AAeroDronePawn& Drone)
 void UAeroAgentBridgeSubsystem::ReleaseClock()
 {
 	OwnerToken.Reset();
+	if (!Fleet.IsEmpty()) DismissFleet();
 	if (UWorld* World = GetWorld())
 	{
 		if (UAeroSimClockSubsystem* Clock = World->GetSubsystem<UAeroSimClockSubsystem>())
@@ -841,8 +889,60 @@ namespace
 		return Numbers({ W.PrecipitationMmPerHour, W.WindSpeedMps, W.AirTemperatureC, W.VisibilityMeters, W.CloudCoverage, G.Soil, G.Fuel, G.Snow, G.River });
 	}
 
-	/** What an agent that patrols the living world needs: its instruments, and the truth to score its reports with. */
-	void WriteWorld(UWorld& World, AAeroDronePawn& Drone, FJsonObject& Root)
+	/** Everything an observation says about one drone. */
+	void WriteDrone(const UWorld& World, const AAeroDronePawn* Drone, bool bManaged, const TSharedRef<FJsonObject>& Root)
+	{
+		const auto Point = GeoPoint(World, Drone->GetActorLocation());
+		if (Point.IsValid()) Root->SetObjectField(TEXT("geographic_position"), Point);
+		Root->SetNumberField(TEXT("above_home_m"), (Drone->GetActorLocation().Z - Drone->GetHomeLocation().Z) / 100.);
+		if (Drone->GetBattery()) Root->SetNumberField(TEXT("battery_pct"), Drone->GetBattery()->GetStateOfChargeFraction() * 100.);
+		Root->SetNumberField(TEXT("episode_seconds"), Drone->GetEpisodeSimSeconds());
+		Root->SetNumberField(TEXT("goal_radius_cm"), Drone->GetEpisodeGoalRadiusCm());
+		Root->SetNumberField(TEXT("state"), static_cast<int32>(Drone->GetDroneState()));
+
+		const FVector Location = Drone->GetActorLocation();
+		const FVector Home = Drone->GetHomeLocation();
+		const FVector Velocity = Drone->CurrentVelocity;
+
+		TArray<TSharedPtr<FJsonValue>> Position;
+		Position.Add(MakeShared<FJsonValueNumber>(Location.X));
+		Position.Add(MakeShared<FJsonValueNumber>(Location.Y));
+		Position.Add(MakeShared<FJsonValueNumber>(Location.Z));
+		Root->SetArrayField(TEXT("pos"), Position);
+
+		TArray<TSharedPtr<FJsonValue>> HomeArray;
+		HomeArray.Add(MakeShared<FJsonValueNumber>(Home.X));
+		HomeArray.Add(MakeShared<FJsonValueNumber>(Home.Y));
+		HomeArray.Add(MakeShared<FJsonValueNumber>(Home.Z));
+		Root->SetArrayField(TEXT("home"), HomeArray);
+
+		TArray<TSharedPtr<FJsonValue>> VelocityArray;
+		VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.X));
+		VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.Y));
+		VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.Z));
+		Root->SetArrayField(TEXT("vel"), VelocityArray);
+
+		Root->SetNumberField(TEXT("yaw"), Drone->GetActorRotation().Yaw);
+
+		TArray<TSharedPtr<FJsonValue>> Observation;
+		for (const float Value : Drone->GetObservationVector())
+		{
+			Observation.Add(MakeShared<FJsonValueNumber>(Value));
+		}
+		Root->SetArrayField(TEXT("obs"), Observation);
+
+		Root->SetNumberField(TEXT("reward"), Drone->GetLastStepReward());
+		const bool bTerminated = !bManaged ? Drone->IsEpisodeTerminated() :
+			(Drone->HasCrashed() || (Drone->GetBattery() && Drone->GetBattery()->RemainingWh <= KINDA_SMALL_NUMBER));
+		const bool bTruncated = !bManaged && Drone->IsEpisodeTruncated();
+		Root->SetBoolField(TEXT("crashed"), Drone->HasCrashed());
+		Root->SetBoolField(TEXT("terminated"), bTerminated);
+		Root->SetBoolField(TEXT("truncated"), bTruncated);
+		Root->SetBoolField(TEXT("done"),
+			bTerminated || bTruncated);
+	}
+
+	void WriteInstruments(const AAeroDronePawn& Drone, FJsonObject& Root)
 	{
 		const auto Sensors = MakeShared<FJsonObject>();
 		const auto Read = [&Sensors](const TCHAR* Name, float Value) { if (FMath::IsFinite(Value)) Sensors->SetNumberField(Name, Value); };
@@ -853,7 +953,12 @@ namespace
 		if (const auto* S = Drone.FindComponentByClass<UAeroWaterLevelSensorComponent>()) Read(TEXT("water_cm"), S->GetLastMeasuredDepthCm());
 		if (const auto* S = Drone.FindComponentByClass<UAeroWeatherSensorComponent>()) Read(TEXT("temperature_c"), S->GetLastMeasuredTemperatureC());
 		Root.SetObjectField(TEXT("sensors"), Sensors);
+	}
 
+	/** What an agent that patrols the living world needs: its instruments, and the truth to score its reports with. */
+	void WriteWorld(UWorld& World, const AAeroDronePawn& Drone, FJsonObject& Root)
+	{
+		WriteInstruments(Drone, Root);
 		const auto* Living = World.GetSubsystem<UAeroLivingWorldSubsystem>();
 		if (!Living || !Living->IsRunning()) return;
 		const double Now = Living->GetPlanTime();
@@ -941,10 +1046,6 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 		}
 		Root->SetObjectField(TEXT("capture_counts"), Counts);
 	}
-	const auto Point = GeoPoint(*GetWorld(), Drone->GetActorLocation());
-	if (Point.IsValid()) Root->SetObjectField(TEXT("geographic_position"), Point);
-	Root->SetNumberField(TEXT("above_home_m"), (Drone->GetActorLocation().Z - Drone->GetHomeLocation().Z) / 100.);
-	if (Drone->GetBattery()) Root->SetNumberField(TEXT("battery_pct"), Drone->GetBattery()->GetStateOfChargeFraction() * 100.);
 	if (const auto* Clock = GetWorld()->GetSubsystem<UAeroSimClockSubsystem>())
 	{
 		Root->SetStringField(TEXT("captured_at"), Clock->GetSimulationUtcIso8601());
@@ -964,53 +1065,21 @@ void UAeroAgentBridgeSubsystem::WriteObservation(int32 Step, const FString& Erro
 		Unsupported.Add(MakeShared<FJsonValueString>(Setting));
 	}
 	Root->SetArrayField(TEXT("unsupported_parameters"), Unsupported);
-	Root->SetNumberField(TEXT("episode_seconds"), Drone->GetEpisodeSimSeconds());
-	Root->SetNumberField(TEXT("goal_radius_cm"), Drone->GetEpisodeGoalRadiusCm());
-	Root->SetNumberField(TEXT("state"), static_cast<int32>(Drone->GetDroneState()));
-
-	const FVector Location = Drone->GetActorLocation();
-	const FVector Home = Drone->GetHomeLocation();
-	const FVector Velocity = Drone->CurrentVelocity;
-
-	TArray<TSharedPtr<FJsonValue>> Position;
-	Position.Add(MakeShared<FJsonValueNumber>(Location.X));
-	Position.Add(MakeShared<FJsonValueNumber>(Location.Y));
-	Position.Add(MakeShared<FJsonValueNumber>(Location.Z));
-	Root->SetArrayField(TEXT("pos"), Position);
-
-	TArray<TSharedPtr<FJsonValue>> HomeArray;
-	HomeArray.Add(MakeShared<FJsonValueNumber>(Home.X));
-	HomeArray.Add(MakeShared<FJsonValueNumber>(Home.Y));
-	HomeArray.Add(MakeShared<FJsonValueNumber>(Home.Z));
-	Root->SetArrayField(TEXT("home"), HomeArray);
-
-	TArray<TSharedPtr<FJsonValue>> VelocityArray;
-	VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.X));
-	VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.Y));
-	VelocityArray.Add(MakeShared<FJsonValueNumber>(Velocity.Z));
-	Root->SetArrayField(TEXT("vel"), VelocityArray);
-
-	Root->SetNumberField(TEXT("yaw"), Drone->GetActorRotation().Yaw);
-
-	TArray<TSharedPtr<FJsonValue>> Observation;
-	for (const float Value : Drone->GetObservationVector())
-	{
-		Observation.Add(MakeShared<FJsonValueNumber>(Value));
-	}
-	Root->SetArrayField(TEXT("obs"), Observation);
-
-	Root->SetNumberField(TEXT("reward"), Drone->GetLastStepReward());
+	WriteDrone(*GetWorld(), Drone, !ManagedRunId.IsEmpty(), Root);
 	Root->SetNumberField(TEXT("step_duration_seconds"), ManagedRunId.IsEmpty() ? GetStepDurationSeconds(Drone) : LastManagedStepSeconds);
-	const bool bTerminated = ManagedRunId.IsEmpty() ? Drone->IsEpisodeTerminated() :
-		(Drone->HasCrashed() || (Drone->GetBattery() && Drone->GetBattery()->RemainingWh <= KINDA_SMALL_NUMBER));
-	const bool bTruncated = ManagedRunId.IsEmpty() && Drone->IsEpisodeTruncated();
-	Root->SetBoolField(TEXT("crashed"), Drone->HasCrashed());
-	Root->SetBoolField(TEXT("terminated"), bTerminated);
-	Root->SetBoolField(TEXT("truncated"), bTruncated);
-	Root->SetBoolField(TEXT("done"),
-		bTerminated || bTruncated);
 
 	if (bReportWorld && ManagedRunId.IsEmpty()) WriteWorld(*GetWorld(), *Drone, *Root);
+	TArray<TSharedPtr<FJsonValue>> Members;
+	for (const AAeroDronePawn* Member : Fleet)
+	{
+		if (!IsValid(Member)) continue;
+		const auto Entry = MakeShared<FJsonObject>();
+		Entry->SetStringField(TEXT("drone_id"), Member->GetDroneId());
+		WriteDrone(*GetWorld(), Member, false, Entry);
+		if (bReportWorld) WriteInstruments(*Member, *Entry);
+		Members.Add(MakeShared<FJsonValueObject>(Entry));
+	}
+	if (!Members.IsEmpty()) Root->SetArrayField(TEXT("fleet"), Members);
 	if (PlanSeeds.Y > 0)
 	{
 		WritePlans(*GetWorld(), PlanSeeds, *Root);

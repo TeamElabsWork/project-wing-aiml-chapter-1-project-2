@@ -370,7 +370,7 @@ const FAeroTerrainSurvey& UAeroLivingWorldSubsystem::GetSurvey()
 {
 	if (Survey.Cells.IsEmpty())
 	{
-		TActorIterator<AAeroDockingStation> Dock(GetWorld());
+		const auto* Dock = AAeroDockingStation::FindPrimary(GetWorld());
 		const FVector Around = Dock ? Dock->GetActorLocation() : FVector::ZeroVector;
 		const double Start = FPlatformTime::Seconds();
 		Survey.Build(*GetWorld(), Around, GetTrees());

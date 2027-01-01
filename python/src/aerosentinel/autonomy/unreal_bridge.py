@@ -5,6 +5,7 @@ import json
 import math
 import socket
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,6 +50,8 @@ class UnrealAgentObservation:
     """In a living world: ``sensors``, ``weather``, ``world_seconds``, ``hour`` and the true ``hazards``."""
     plans: dict[str, Any] = field(default_factory=dict)
     """The terrain ``survey`` and world ``plans``, when the reset asked for them."""
+    fleet: tuple[UnrealAgentObservation, ...] = ()
+    """The other drones in the same world, when the reset asked for several."""
 
     @property
     def done(self) -> bool:
@@ -113,13 +116,17 @@ class UnrealAgentBridge:
         self, *, seed: int | None = None, scenario: ScenarioDefinition | None = None, run_id: str | None = None,
         instance: str | None = None, command_id: str | None = None, initial_battery_pct: float = 100,
         expires_at: datetime | None = None, new_run: bool = False, living: bool = False,
-        horizon_seconds: float | None = None, plan_seeds: tuple[int, int] | None = None,
+        horizon_seconds: float | None = None, plan_seeds: tuple[int, int] | None = None, drones: int = 1,
     ) -> UnrealAgentObservation:
         """Start an episode. ``new_run`` files its records under a run ID of their own.
 
         ``living`` starts a world whose weather evolves and sets off hazards, over ``horizon_seconds``.
         ``plan_seeds`` (first seed, count up to 200) also returns what would happen in those worlds.
+        ``drones`` flies several in the same world, each starting in a region of its own. The first is the
+        dock's and decides when the episode ends; the others are in the observation's ``fleet``.
         """
+        if drones < 1 or drones > 1 and scenario is not None:
+            raise ValueError("drones must be at least 1, and exactly 1 in a configured scenario")
         if scenario is not None:
             if seed is not None or run_id is None:
                 raise ValueError("A configured reset requires a run ID and uses the scenario seed")
@@ -142,6 +149,8 @@ class UnrealAgentBridge:
             action["new_run"] = True
         if living:
             action["living"] = True
+        if drones > 1:
+            action["drones"] = drones
         if horizon_seconds is not None:
             action["horizon_seconds"] = horizon_seconds
         if plan_seeds is not None:
@@ -154,6 +163,9 @@ class UnrealAgentBridge:
             observation = self._exchange(action, expires_at)
             if scenario is not None and observation.scenario_run_id != run_id:
                 raise ValueError("Unreal did not confirm the requested scenario run ID")
+            if len(observation.fleet) != drones - 1:
+                raise ValueError(f"Unreal started {len(observation.fleet) + 1} of the {drones} drones; "
+                                 "there is one starting place per region")
             return observation
         except (OSError, TimeoutError, ValueError):
             self._done = True
@@ -167,21 +179,23 @@ class UnrealAgentBridge:
         yaw_rate: float = 0.0,
         *,
         release: bool = False,
+        fleet: Sequence[tuple[float, float, float, float]] = (),
     ) -> UnrealAgentObservation:
+        """Fly one step. ``fleet`` holds one such command for each of the other drones, in their order."""
         if self.session is None or self._done:
             raise RuntimeError("reset the Unreal bridge before sending a step")
-        values = (vx, vy, vz, yaw_rate)
-        if any(
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not math.isfinite(value)
-            for value in values
-        ):
-            raise ValueError("flight commands must be finite")
-        if math.sqrt(vx * vx + vy * vy + vz * vz) > self.max_speed_cm_s:
-            raise ValueError(f"velocity magnitude exceeds {self.max_speed_cm_s} cm/s")
-        if abs(yaw_rate) > self.max_yaw_rate_deg_s:
-            raise ValueError(f"yaw rate exceeds {self.max_yaw_rate_deg_s} degrees/s")
+        for command in ((vx, vy, vz, yaw_rate), *fleet):
+            if any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                for value in command
+            ):
+                raise ValueError("flight commands must be finite")
+            if math.hypot(*command[:3]) > self.max_speed_cm_s:
+                raise ValueError(f"velocity magnitude exceeds {self.max_speed_cm_s} cm/s")
+            if abs(command[3]) > self.max_yaw_rate_deg_s:
+                raise ValueError(f"yaw rate exceeds {self.max_yaw_rate_deg_s} degrees/s")
 
         self.step_index += 1
         try:
@@ -193,6 +207,8 @@ class UnrealAgentBridge:
                 "vz": vz,
                 "yaw_rate": yaw_rate,
             }
+            if fleet:
+                action["fleet"] = [list(command) for command in fleet]
             if release:
                 action["stop"] = True
             observation = self._exchange(action)
@@ -415,6 +431,7 @@ def _parse_observation(payload: dict[str, Any]) -> UnrealAgentObservation:
         capture_counts=TypeAdapter(dict[str, int]).validate_python(payload.get("capture_counts", {}), strict=True),
         world={key: payload[key] for key in ("sensors", "world_seconds", "hour", "weather", "hazards") if key in payload},
         plans={key: payload[key] for key in ("survey", "survey_spacing_cm", "horizon_seconds", "plans") if key in payload},
+        fleet=tuple(_parse_observation({**payload, "fleet": [], **member}) for member in payload.get("fleet", [])),
         unsupported_parameters=tuple(
             item for item in payload.get("unsupported_parameters", []) if isinstance(item, str)
         ) if isinstance(payload.get("unsupported_parameters"), list) else (),

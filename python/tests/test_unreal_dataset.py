@@ -21,19 +21,21 @@ def _write_sensor(
     run_id: str = "run-a",
     seed: int = 7,
     phase: str = "Idle",
+    drone: str = "DRN-001",
+    x: float = 1000,
 ) -> None:
-    directory = root / "Rainfall" / "DRN-001" / run_id
+    directory = root / "Rainfall" / drone / run_id
     directory.mkdir(parents=True, exist_ok=True)
     record = {
         "schema": "aero.sensor_record/1",
-        "drone_id": "DRN-001",
+        "drone_id": drone,
         "scenario_run_id": run_id,
         "scenario_seed": seed,
         "sensor": "Rainfall",
         "sample_index": seconds // 5,
         "sim_seconds": seconds,
         "region": {"region_id": "RiverFloodplain"},
-        "pose": {"engine_location_cm": {"x": 1000, "y": 2000, "z": 0}},
+        "pose": {"engine_location_cm": {"x": x, "y": 2000, "z": 0}},
         "rainfall": {
             "rainfall_mm_per_hour_ground_truth": 70.0,
             "rainfall_mm_per_hour_measured": 12.0 + seconds / 1000,
@@ -111,6 +113,19 @@ def test_unreal_timeline_builds_early_warning_windows_without_current_hazard_lea
     assert windows.targets[:, flood_index].sum() > 0
     assert np.all(windows.targets[:, HAZARD_NAMES.index("fire")] == 0)
     assert np.all(windows.sample_times < 300)
+
+
+def test_drones_that_fly_together_are_separate_series_of_one_scenario(tmp_path):
+    for seconds in range(0, 601, 5):
+        _write_sensor(tmp_path, seconds)
+        _write_sensor(tmp_path, seconds, drone="DRN-001-2", x=40_000)
+    _write_timeline(tmp_path)
+    windows = build_training_windows(load_unreal_dataset(tmp_path), window_steps=3, horizon_seconds=60.0)
+    assert len(set(windows.scenario_ids)) == 1 and len(set(windows.series_ids)) == 2
+    x = windows.features[:, -1, FEATURE_NAMES.index("position_x_km")]
+    assert sorted(set(np.round(x, 3).tolist())) == pytest.approx([0.01, 0.4])  # never their average
+    flood = windows.targets[:, HAZARD_NAMES.index("flood")]
+    assert flood[x < 0.2].any() and not flood[x > 0.2].any()
 
 
 def test_loader_uses_local_ground_truth_after_timeline_coverage_ends(tmp_path):
@@ -315,3 +330,31 @@ def test_a_stronger_overlapping_hazard_does_not_hide_an_active_one(tmp_path):
     path.write_text(json.dumps(record), encoding="utf-8")
 
     assert load_unreal_dataset(tmp_path).records[0].active_hazards == {"fire"}
+
+
+def test_scenario_split_holds_out_examples_of_a_rare_hazard():
+    from aerosentinel.intelligence.unreal_dataset import TrainingWindows
+
+    targets = np.zeros((60, 4), dtype=np.float32)
+    targets[[0, 6], 2] = 1.0  # landslides in only two of the ten scenarios
+    windows = TrainingWindows(
+        features=np.zeros((60, 2, 20), dtype=np.float32), targets=targets,
+        scenario_ids=tuple(f"run:{i // 6}" for i in range(60)), series_ids=("zone-a",) * 60,
+        sample_times=np.arange(60.0), input_start_times=np.arange(60.0), forecast_end_times=np.arange(60.0),
+    )
+    for seed in range(5):
+        training, validation, _ = split_training_windows(windows, seed=seed)
+        assert len(validation) == 12
+        assert targets[training, 2].sum() == targets[validation, 2].sum() == 1
+
+
+def test_readings_outside_every_zone_are_kept(tmp_path):
+    path = _write_sensor(tmp_path, 10)
+    path = path if path else next((tmp_path).rglob("*.json"))
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["region"] = {"region_id": "None"}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    dataset = load_unreal_dataset(tmp_path)
+
+    assert (len(dataset.records), dataset.records_outside_zones) == (1, 1)

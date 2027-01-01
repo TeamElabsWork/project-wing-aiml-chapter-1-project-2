@@ -21,6 +21,7 @@
 #include "Components/SceneComponent.h"
 #include "Sensors/AeroRecordWriter.h"
 #include "Core/AeroSimClockSubsystem.h"
+#include "Core/AeroSimSettings.h"
 #include "Core/AeroGeoSubsystem.h"
 #include "World/AeroHighlandLandscape.h"
 #include "World/AeroWeatherDirector.h"
@@ -423,6 +424,24 @@ void AAeroDronePawn::SetHomeLocation(const FVector& InHomeLocation)
 	{
 		BuildDefaultPatrolLoop();
 	}
+}
+
+FString AAeroDronePawn::GetDroneId() const
+{
+	const FString& Id = GetDefault<UAeroSimSettings>()->DroneId;
+	return FleetIndex > 0 ? FString::Printf(TEXT("%s-%d"), *Id, FleetIndex + 1) : Id;
+}
+
+AAeroDronePawn* AAeroDronePawn::FindPrimary(const UWorld* World)
+{
+	if (World)
+	{
+		for (TActorIterator<AAeroDronePawn> It(World); It; ++It)
+		{
+			if (It->FleetIndex == 0) return *It;
+		}
+	}
+	return nullptr;
 }
 
 void AAeroDronePawn::HandleReserveReached()
@@ -837,7 +856,8 @@ void AAeroDronePawn::ResetEpisodeWithScenarioSeed(int32 ScenarioSeed, bool bRese
 
 	// The scenario seed also fixes the airframe and the wind, so an episode replays exactly.
 	const UAeroDisasterSubsystem* Scenario = World ? World->GetSubsystem<UAeroDisasterSubsystem>() : nullptr;
-	const uint64 Seed = static_cast<uint64>(ScenarioSeed >= 0 ? ScenarioSeed : (Scenario ? Scenario->GetScenarioSeed() : 0));
+	const uint64 Seed = static_cast<uint64>(ScenarioSeed >= 0 ? ScenarioSeed : (Scenario ? Scenario->GetScenarioSeed() : 0))
+		+ static_cast<uint64>(FleetIndex) * 0x9E3779B97F4A7C15ULL;
 	AeroFlight::FRandom Random(Seed ^ 0xA3EF110DULL);
 	if (ScenarioSeed >= 0)
 	{
@@ -845,7 +865,7 @@ void AAeroDronePawn::ResetEpisodeWithScenarioSeed(int32 ScenarioSeed, bool bRese
 	}
 	Flight.Airframe = Flight.Nominal;
 	Flight.Wind.Reset(Seed, Random.Range(-UE_DOUBLE_PI, UE_DOUBLE_PI));
-	if (bRandomizeEpisodeDynamics && bResetScenario)
+	if (bRandomizeEpisodeDynamics && (bResetScenario || FleetIndex > 0))
 	{
 		Flight.Airframe.MassKg *= Random.Range(0.92, 1.08);
 		Flight.Airframe.ThrustCoefficient *= Random.Range(0.95, 1.05);
@@ -858,7 +878,7 @@ void AAeroDronePawn::ResetEpisodeWithScenarioSeed(int32 ScenarioSeed, bool bRese
 			{
 				Flight.Wind.Reset(Seed, Director->GetWindHeading());
 			}
-			else
+			else if (FleetIndex == 0) // one weather for all
 			{
 				Director->SetManualWeatherActive(true);
 				Director->SetWindSpeedMps(static_cast<float>(Wind));

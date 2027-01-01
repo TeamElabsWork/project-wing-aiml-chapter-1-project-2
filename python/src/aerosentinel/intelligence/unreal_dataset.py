@@ -5,7 +5,7 @@ import json
 import math
 from bisect import bisect_left, bisect_right
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ FEATURE_NAMES = (
     "position_y_km",
 )
 INPUT_NAMES = FEATURE_NAMES + tuple(f"{name}_available" for name in FEATURE_NAMES)
+OUTSIDE_ZONES = "z-none"
 HAZARD_NAMES = ("flood", "fire", "landslide", "structural_crack")
 
 _SENSOR_DIRS = ("Rainfall", "SoilMoisture", "WaterLevel", "Weather", "Gas", "Thermal")
@@ -49,6 +50,7 @@ class UnrealRecord:
     sim_seconds: float
     features: tuple[float | None, ...]
     active_hazards: frozenset[str]
+    drone_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -146,7 +148,7 @@ def _sensor_features(sensor: str, document: dict[str, Any], path: Path) -> dict[
     return values
 
 
-def _parse_sensor_file(path: Path, root: Path) -> tuple[UnrealRecord | None, int | None, str]:
+def _parse_sensor_file(path: Path, root: Path) -> tuple[UnrealRecord, int | None, str]:
     try:
         document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -166,7 +168,7 @@ def _parse_sensor_file(path: Path, root: Path) -> tuple[UnrealRecord | None, int
     run_id = _run_id(document, path, root)
     seed = _seed(document, path)
     if not isinstance(region_id, str) or not region_id or region_id == "None":
-        return None, seed, run_id
+        region_id = OUTSIDE_ZONES  # hazards happen there too, and the zone is not an input of the model
 
     ground_truth = document.get("ground_truth", {})
     if not isinstance(ground_truth, dict):
@@ -206,6 +208,7 @@ def _parse_sensor_file(path: Path, root: Path) -> tuple[UnrealRecord | None, int
         sim_seconds=sim_seconds,
         features=tuple(feature_values[name] for name in FEATURE_NAMES),
         active_hazards=active_hazards,
+        drone_id=str(document.get("drone_id") or ""),
     ), seed, run_id
 
 
@@ -303,9 +306,7 @@ def load_unreal_dataset(root: str | Path) -> UnrealDataset:
     with ThreadPoolExecutor(max_workers=16) as pool:
         parsed_records = list(pool.map(lambda path: _parse_sensor_file(path, dataset_root), sensor_paths, chunksize=64))
     for path, (record, seed, run_id) in zip(sensor_paths, parsed_records, strict=True):
-        if record is None:
-            outside_zones += 1
-            continue
+        outside_zones += record.region_id == OUTSIDE_ZONES
         pending_records.append((record, seed, run_id, path))
 
     max_sensor_times: dict[str, float] = {}
@@ -320,13 +321,7 @@ def load_unreal_dataset(root: str | Path) -> UnrealDataset:
         )
         if seed is None and has_matching_timeline and len(timeline_seeds.get(run_id, set())) == 1:
             inferred_seed = next(iter(timeline_seeds[run_id]))
-            record = UnrealRecord(
-                scenario_id=_scenario_id(run_id, inferred_seed),
-                region_id=record.region_id,
-                sim_seconds=record.sim_seconds,
-                features=record.features,
-                active_hazards=record.active_hazards,
-            )
+            record = replace(record, scenario_id=_scenario_id(run_id, inferred_seed))
         elif seed is None and has_matching_timeline and len(timeline_seeds.get(run_id, set())) > 1:
             raise UnrealDatasetError(
                 f"{path}: sensor records lack scenario_seed but their timeline contains multiple seeds"
@@ -335,7 +330,7 @@ def load_unreal_dataset(root: str | Path) -> UnrealDataset:
 
     timeline = tuple(event for event, _, _ in parsed_timelines)
     if not records:
-        raise UnrealDatasetError(f"No sensor records fall inside a configured Unreal zone under {dataset_root}")
+        raise UnrealDatasetError(f"No sensor records found under {dataset_root}")
     return UnrealDataset(
         records=tuple(records),
         timeline=timeline,
@@ -346,9 +341,12 @@ def load_unreal_dataset(root: str | Path) -> UnrealDataset:
 
 
 def _aggregate_records(records: tuple[UnrealRecord, ...]) -> dict[str, dict[str, list[tuple[float, list[float | None], set[str]]]]]:
+    """Rows of simultaneous readings, by scenario and then by series: one drone in one region."""
     accumulators: dict[tuple[str, str, float], dict[str, Any]] = {}
     for record in records:
-        key = (record.scenario_id, record.region_id, round(record.sim_seconds, 3))
+        # Drones that fly together read different places at the same time, which must not be averaged.
+        series = f"{record.drone_id}/{record.region_id}" if record.drone_id else record.region_id
+        key = (record.scenario_id, series, round(record.sim_seconds, 3))
         entry = accumulators.setdefault(key, {
             "values": [[] for _ in FEATURE_NAMES],
             "hazards": set(),
@@ -513,22 +511,44 @@ def build_training_windows(
     )
 
 
+def balanced_holdout(counts: np.ndarray, fraction: float, rng: np.random.Generator) -> np.ndarray:
+    """Rows (scenarios) to hold out, chosen so that every column (kind of example) has about ``fraction`` of its total there.
+
+    A purely random choice easily leaves a rare hazard on one side only.
+    """
+    held_out_count = max(1, min(len(counts) - 1, round(len(counts) * fraction)))
+    totals = counts.sum(axis=0)
+    shares = counts[:, totals > 0] / totals[totals > 0]
+
+    def unevenness(chosen: np.ndarray) -> float:
+        held_out = shares[chosen].sum(axis=0)
+        one_sided = (held_out < 1e-9) | (held_out > 1.0 - 1e-9)
+        return float((np.abs(held_out - fraction) + one_sided).sum())
+
+    return min((rng.permutation(len(counts))[:held_out_count] for _ in range(500)), key=unevenness)
+
+
 def split_training_windows(
     windows: TrainingWindows,
     *,
     validation_fraction: float = 0.2,
     seed: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    """Split by scenario seed; for one scenario, use a chronological split with a purge gap."""
+    """Split by scenario seed; for one scenario, use a chronological split with a purge gap.
+
+    Whole scenarios are held out, about ``validation_fraction`` of the windows and of each hazard's examples.
+    """
     if not 0.0 < validation_fraction < 1.0:
         raise ValueError("validation_fraction must be between 0 and 1")
     scenario_ids = sorted(set(windows.scenario_ids))
     indices = np.arange(len(windows.features))
     if len(scenario_ids) > 1:
         rng = np.random.default_rng(seed)
-        shuffled = list(rng.permutation(scenario_ids))
-        validation_count = max(1, min(len(scenario_ids) - 1, round(len(scenario_ids) * validation_fraction)))
-        validation_scenarios = set(shuffled[:validation_count])
+        of_scenario = np.searchsorted(scenario_ids, windows.scenario_ids)
+        counted = np.column_stack((np.ones(len(indices)), windows.targets))
+        counts = np.zeros((len(scenario_ids), counted.shape[1]))
+        np.add.at(counts, of_scenario, counted)
+        validation_scenarios = {scenario_ids[i] for i in balanced_holdout(counts, validation_fraction, rng)}
         validation_indices = np.asarray(
             [i for i, scenario in enumerate(windows.scenario_ids) if scenario in validation_scenarios],
             dtype=np.int64,

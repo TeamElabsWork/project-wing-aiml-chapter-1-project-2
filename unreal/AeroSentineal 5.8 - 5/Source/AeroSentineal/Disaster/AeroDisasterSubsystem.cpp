@@ -323,8 +323,7 @@ void UAeroDisasterSubsystem::StartScenario(int32 Seed)
 	// Anchor on the docking station when the level has one, so the hazards sit in the same frame of
 	// reference as the patrol loop rather than at an arbitrary world coordinate.
 	FVector Anchor = FVector::ZeroVector;
-	const AAeroDockingStation* Station = Cast<AAeroDockingStation>(
-		UGameplayStatics::GetActorOfClass(World, AAeroDockingStation::StaticClass()));
+	const AAeroDockingStation* Station = AAeroDockingStation::FindPrimary(World);
 	if (Station)
 	{
 		Anchor = Station->GetActorLocation();
@@ -510,7 +509,7 @@ void UAeroDisasterSubsystem::RunAnomalyCommand(const TArray<FString>& Args, FOut
 		return;
 	}
 	UWorld* World = GetWorld();
-	auto* Drone = Cast<AAeroDronePawn>(UGameplayStatics::GetActorOfClass(World, AAeroDronePawn::StaticClass()));
+	auto* Drone = AAeroDronePawn::FindPrimary(World);
 	const auto* Clock = World->GetSubsystem<UAeroSimClockSubsystem>();
 	if (!bScenarioRunning || !Clock || !Drone)
 	{
@@ -598,7 +597,7 @@ void UAeroDisasterSubsystem::CheckTrainingTerrain()
 void UAeroDisasterSubsystem::PlaceTrainingEvent(EAeroDisasterType Type, const FHitResult& Ground, bool bInvestigate)
 {
 	UWorld* World = GetWorld();
-	auto* Drone = Cast<AAeroDronePawn>(UGameplayStatics::GetActorOfClass(World, AAeroDronePawn::StaticClass()));
+	auto* Drone = AAeroDronePawn::FindPrimary(World);
 	const auto* Clock = World->GetSubsystem<UAeroSimClockSubsystem>();
 	if (!Drone || !Clock || !bScenarioRunning) return;
 	FRandomStream Stream(ScenarioSeed);

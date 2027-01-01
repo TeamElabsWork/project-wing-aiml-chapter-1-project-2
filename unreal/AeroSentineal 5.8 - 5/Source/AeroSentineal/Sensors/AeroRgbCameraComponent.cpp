@@ -648,7 +648,7 @@ FString UAeroRgbCameraComponent::BuildImageAnnotations(TSharedRef<FJsonObject> R
 
 		// A few points glimpsed between leaves, or a speck a few pixels wide, is not something to learn from.
 		const double VisibleFraction = static_cast<double>(Visible) / FMath::Max(Points.Num(), 1);
-		const bool bOccluded = VisibleFraction < 0.04
+		const bool bOccluded = VisibleFraction < 0.04 || Visible < 0.15 * InFrame
 			|| (MaxX - MinX) * ResolutionX < 8.0 || (MaxY - MinY) * ResolutionY < 8.0;
 		const FVector Centre = Instance.Origin + FVector(0.0, 0.0, RadiusCm * 0.5);
 

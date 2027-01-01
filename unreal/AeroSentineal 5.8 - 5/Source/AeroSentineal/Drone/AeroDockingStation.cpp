@@ -4,11 +4,105 @@
 
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/Texture2D.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Core/AeroLog.h"
 #include "Drone/AeroDronePawn.h"
+#include "EngineUtils.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#include "RL/AeroAgentBridgeSubsystem.h"
+#include "Sensors/AeroRgbCameraComponent.h"
+#include "Sensors/AeroThermalCameraComponent.h"
+#include "TimerManager.h"
+#include "World/AeroHighlandLandscape.h"
+#include "World/AeroRegionSubsystem.h"
+
+namespace
+{
+	/**
+	 * Where the terrain is painted as road, footpath or stream, none of which has any geometry to trace.
+	 * Blender/scripts/build_gangtok_world.py writes the texture: the distance inside each, from -8 to 8 m, over a
+	 * square centred on the origin with north up. Only the editor's binaries can read it.
+	 */
+	class FPaintedWays
+	{
+	public:
+		FPaintedWays()
+		{
+#if WITH_EDITORONLY_DATA
+			auto* Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Game/AeroSentinel/World/Gangtok/T_Gangtok_Ways.T_Gangtok_Ways"));
+			if (Texture && Texture->Source.IsValid() && Texture->Source.GetFormat() == TSF_BGRA8
+				&& Texture->Source.GetMipData(Pixels, 0))
+			{
+				Side = Texture->Source.GetSizeX();
+			}
+#endif
+			if (Side == 0) UE_LOG(LogAeroSentinel, Warning, TEXT("The map of roads could not be read; a docking station may stand on one"));
+		}
+
+		bool IsNear(const FVector& Position, double Metres) const
+		{
+			constexpr double HalfWorld = 256000.0;
+			const int64 Column = FMath::FloorToInt64((Position.X + HalfWorld) / (2.0 * HalfWorld) * Side);
+			const int64 Row = FMath::FloorToInt64((Position.Y + HalfWorld) / (2.0 * HalfWorld) * Side);
+			if (Side == 0 || Column < 0 || Row < 0 || Column >= Side || Row >= Side) return false;
+			const uint8* Pixel = &Pixels[(Row * Side + Column) * 4];
+			return (FMath::Max3(Pixel[0], Pixel[1], Pixel[2]) / 255.0 - 0.5) * 16.0 > -Metres;
+		}
+
+	private:
+		TArray64<uint8> Pixels;
+		int64 Side = 0;
+	};
+
+	/** The most level open ground around Centre, at the height of its highest corner, so that no corner is buried. */
+	bool FindPadSite(UWorld& World, const AAeroDronePawn& Above, const FPaintedWays& Ways, const FVector& Centre,
+		const FVector& Extent, FVector& Site)
+	{
+		constexpr double Spacing = 1000.0;
+		constexpr int32 Reach = 10;
+		double Best = TNumericLimits<double>::Max();
+		for (int32 X = -Reach; X <= Reach; ++X)
+		{
+			for (int32 Y = -Reach; Y <= Reach; ++Y)
+			{
+				const FVector Middle = Centre + FVector(X * Spacing, Y * Spacing, 0.0);
+				if (Ways.IsNear(Middle, 6.0)) continue;
+				double Low = TNumericLimits<double>::Max(), High = -Low, Highest = -Low;
+				bool bOpen = true;
+				// The corners of the pad, and of a wider square that must be clear for the rotors.
+				for (int32 Point = 0; Point < 8 && bOpen; ++Point)
+				{
+					const double Scale = Point < 4 ? 1.0 : 1.8;
+					const FVector Position = Middle + FVector(Point & 1 ? Extent.X : -Extent.X, Point & 2 ? Extent.Y : -Extent.Y, 0.0) * Scale;
+					FHitResult Ground;
+					double Top;
+					// A roof or a tree on top of the terrain rules the place out.
+					bOpen = AAeroHighlandLandscape::TraceTerrain(World, Position, Ground)
+						&& Above.FindSurface(Position, Top) && Top - Ground.ImpactPoint.Z < 30.0;
+					Highest = FMath::Max(Highest, Ground.ImpactPoint.Z);
+					if (Point >= 4) continue;
+					Low = FMath::Min(Low, Ground.ImpactPoint.Z);
+					High = FMath::Max(High, Ground.ImpactPoint.Z);
+				}
+				const double Cost = High - Low + 0.01 * FVector::Dist2D(Middle, Centre);
+				if (!bOpen || Cost >= Best) continue;
+				// Trunks and walls can stand between the corners.
+				const FVector Room(1.8 * Extent.X, 1.8 * Extent.Y, 750.0);
+				if (!World.OverlapAnyTestByChannel(FVector(Middle.X, Middle.Y, Highest + 50.0 + Room.Z), FQuat::Identity,
+					ECC_Visibility, FCollisionShape::MakeBox(Room)))
+				{
+					Best = Cost;
+					Site = FVector(Middle.X, Middle.Y, High + Extent.Z);
+				}
+			}
+		}
+		return Best < TNumericLimits<double>::Max();
+	}
+}
 
 AAeroDockingStation::AAeroDockingStation()
 {
@@ -123,6 +217,106 @@ void AAeroDockingStation::BeginPlay()
 			Drone->BeginMission();
 		}
 	}
+
+	int32 TrainerPort = 0;
+	if (FleetIndex == 0 && StationsInOtherRegions > 0
+		&& !FParse::Value(FCommandLine::Get(), TEXT("AeroBridgePort="), TrainerPort))
+	{
+		// Give the regions a moment to stream in.
+		FTimerHandle Timer;
+		GetWorldTimerManager().SetTimer(Timer, this, &AAeroDockingStation::OpenOtherRegions, 2.0f);
+	}
+}
+
+void AAeroDockingStation::OpenOtherRegions()
+{
+	const auto* Bridge = GetWorld()->GetSubsystem<UAeroAgentBridgeSubsystem>();
+	if (Bridge && Bridge->IsInControl()) return; // it places the stations it wants
+
+	for (const AAeroDockingStation* Station : PlaceInRegions(*GetWorld(), StationsInOtherRegions))
+	{
+		AAeroDronePawn* Drone = Station->DockedDrone;
+		// Nobody looks through these cameras here, and two more views per drone would cost most of the frame rate.
+		if (auto* Camera = Drone->FindComponentByClass<UAeroRgbCameraComponent>()) Camera->SetSensorEnabled(false);
+		if (auto* Camera = Drone->GetThermalCamera()) Camera->SetSensorEnabled(false);
+		Drone->BeginMission();
+	}
+}
+
+AAeroDockingStation* AAeroDockingStation::FindPrimary(const UWorld* World)
+{
+	if (World)
+	{
+		for (TActorIterator<AAeroDockingStation> It(World); It; ++It)
+		{
+			if (It->FleetIndex == 0) return *It;
+		}
+	}
+	return nullptr;
+}
+
+void AAeroDockingStation::RemoveFromRegions(UWorld& World)
+{
+	if (World.bIsTearingDown) return;
+	for (TActorIterator<AAeroDockingStation> It(&World); It; ++It)
+	{
+		if (It->FleetIndex == 0) continue;
+		if (IsValid(It->DockedDrone)) It->DockedDrone->Destroy();
+		It->Destroy();
+	}
+}
+
+TArray<AAeroDockingStation*> AAeroDockingStation::PlaceInRegions(UWorld& World, int32 Count)
+{
+	RemoveFromRegions(World);
+	TArray<AAeroDockingStation*> Placed;
+	AAeroDockingStation* Primary = FindPrimary(&World);
+	const AAeroDronePawn* Lead = AAeroDronePawn::FindPrimary(&World);
+	const auto* Regions = World.GetSubsystem<UAeroRegionSubsystem>();
+	if (Count < 1 || !Primary || !Lead || !Regions) return Placed;
+
+	TArray<EAeroZoneId> Zones;
+	Regions->GetAllZoneIds(Zones);
+	Zones.Sort();
+	EAeroZoneId Taken;
+	float Distance;
+	if (Regions->ResolveNearestZone(Primary->GetActorLocation(), Taken, Distance)) Zones.Remove(Taken);
+	// The ground does not change, so each site is looked for once.
+	TOptional<FPaintedWays> Ways;
+	for (const EAeroZoneId Zone : Zones)
+	{
+		if (Placed.Num() >= Count) break;
+		const FString Region = UAeroRegionSubsystem::ZoneIdToName(Zone);
+		if (!Primary->RegionSites.Contains(Zone))
+		{
+			if (!Ways) Ways.Emplace();
+			FVector Site;
+			if (!FindPadSite(World, *Lead, *Ways, Regions->GetZoneCenter(Zone), Primary->PadExtent, Site))
+			{
+				UE_LOG(LogAeroSentinel, Warning, TEXT("No open ground for a docking station in %s"), *Region);
+				continue;
+			}
+			Primary->RegionSites.Add(Zone, Site);
+		}
+		const FTransform Transform(Primary->RegionSites[Zone]);
+		auto* Station = World.SpawnActorDeferred<AAeroDockingStation>(Primary->GetClass(), Transform, nullptr, nullptr,
+			ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+		if (!Station) continue;
+		Station->FleetIndex = Placed.Num() + 1;
+		Station->DroneClass = Lead->GetClass();
+		Station->PadExtent = Primary->PadExtent;
+		Station->bSpawnDroneOnBeginPlay = false;
+		Station->bPossessSpawnedDrone = false;
+		Station->FinishSpawning(Transform);
+		if (!Station->SpawnDrone())
+		{
+			Station->Destroy();
+			continue;
+		}
+		Placed.Add(Station);
+		UE_LOG(LogAeroSentinel, Log, TEXT("Docking station of drone %s placed in %s"), *Station->DockedDrone->GetDroneId(), *Region);
+	}
+	return Placed;
 }
 
 FTransform AAeroDockingStation::GetDroneSpawnTransform() const
@@ -147,8 +341,8 @@ AAeroDronePawn* AAeroDockingStation::SpawnDrone()
 	// An airframe already placed in the level IS the deployment: adopt it rather than deploying a
 	// second one. Two airframes in one training environment interleave two trajectories into the same
 	// dataset and give the player two HUDs fighting for one viewport.
-	if (AAeroDronePawn* Existing = Cast<AAeroDronePawn>(
-			UGameplayStatics::GetActorOfClass(World, AAeroDronePawn::StaticClass())))
+	// Stations in other regions have a drone of their own, which files its records under its own ID.
+	if (AAeroDronePawn* Existing = FleetIndex == 0 ? AAeroDronePawn::FindPrimary(World) : nullptr)
 	{
 		DockedDrone = Existing;
 
@@ -178,11 +372,8 @@ AAeroDronePawn* AAeroDockingStation::SpawnDrone()
 
 	const FTransform SpawnTransform = GetDroneSpawnTransform();
 
-	FActorSpawnParameters Params;
-	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	Params.Owner = this;
-
-	AAeroDronePawn* Drone = World->SpawnActor<AAeroDronePawn>(ClassToSpawn, SpawnTransform, Params);
+	AAeroDronePawn* Drone = World->SpawnActorDeferred<AAeroDronePawn>(ClassToSpawn, SpawnTransform, this, nullptr,
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 	if (!Drone)
 	{
 		UE_LOG(LogAeroSentinel, Error, TEXT("Docking station %s failed to spawn a drone"), *GetName());
@@ -190,6 +381,9 @@ AAeroDronePawn* AAeroDockingStation::SpawnDrone()
 	}
 
 	DockedDrone = Drone;
+	Drone->FleetIndex = FleetIndex;
+	Drone->CruiseAltitude += 1000.0f * FleetIndex; // neighbouring patrols cross at different heights
+	Drone->FinishSpawning(SpawnTransform);
 	Drone->SetHomeLocation(SpawnTransform.GetLocation());
 
 	if (bPossessSpawnedDrone)

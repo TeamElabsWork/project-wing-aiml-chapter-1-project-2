@@ -59,6 +59,12 @@ def test_record_conversion_uses_measurements_not_ground_truth(tmp_path):
     assert observation["id"] == observation_from_record(_record(), tmp_path / "other.json")["id"]
 
 
+def test_simultaneous_records_of_two_drones_are_different_observations(tmp_path):
+    ids = [observation_from_record({**_record(), **drone}, tmp_path / "sample.json", region_id="valley")["id"]
+           for drone in ({}, {"drone_id": "DRN-001"}, {"drone_id": "DRN-001-2"}, {"drone_id": "DRN-001-3"})]
+    assert ids[0] == ids[1] and len(set(ids)) == 3
+
+
 def test_watch_skips_unchanged_files_and_retries_missing_frame(tmp_path, monkeypatch):
     from scripts import ingest_unreal_records as bridge
 

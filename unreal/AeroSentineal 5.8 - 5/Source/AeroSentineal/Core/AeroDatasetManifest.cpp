@@ -102,7 +102,7 @@ namespace
 				Sensors.Add(MakeShared<FJsonValueObject>(Entry));
 			}
 
-			// This simulator flies one airframe; a second one would need its own manifest.
+			// Every drone of a group carries the same sensors.
 			break;
 		}
 

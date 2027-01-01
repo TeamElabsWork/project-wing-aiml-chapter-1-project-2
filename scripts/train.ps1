@@ -10,8 +10,9 @@ Starts and stops its own simulation; the Unreal Editor does not need to be open.
   .\scripts\train.ps1 patrol-test         examine it in the simulation, in worlds it has not seen
   .\scripts\train.ps1 data                record sensor data for the risk models
   .\scripts\train.ps1 data -Images        also record labelled camera frames for the detector
+  .\scripts\train.ps1 data -Drones 3      several drones record each world together, from different regions
   .\scripts\train.ps1 risk                train the LSTM and XGBoost risk models on the recorded data
-  .\scripts\train.ps1 detect              train the YOLO detector on the recorded frames
+  .\scripts\train.ps1 detect              train the YOLO detector on the recorded frames (-Resume continues it)
 
 Ctrl+C stops safely. Results are kept in runs/.
 #>
@@ -19,12 +20,14 @@ Ctrl+C stops safely. Results are kept in runs/.
 param(
     [Parameter(Mandatory, Position = 0)][ValidateSet('fly', 'test', 'patrol', 'patrol-test', 'data', 'risk', 'detect')][string]$Task,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name = 'main',
+    [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$DataName = $Name,
     [ValidateRange(1, 1000000000)][int]$Steps = 1000000,
     [switch]$Resume,
     [ValidateRange(1, 1000)][int]$Episodes = 50,
     [ValidateRange(1, 1000)][int]$Runs = 20,
     [ValidateRange(0, 1000000)][int]$FirstSeed = 1,
     [switch]$Images,
+    [ValidateRange(1, 5)][int]$Drones = 1,
     [ValidateRange(1, 1000)][int]$Epochs = 30,
     [string]$Engine
 )
@@ -34,8 +37,8 @@ $python = Join-Path $root '.venv\Scripts\python.exe'
 if (!(Test-Path -LiteralPath $python)) { throw "The Python environment is missing: $python. See docs/ml-training.md." }
 $flight = Join-Path $root "runs\flight\$Name"
 # Sensor-only and camera datasets are kept apart, so that either can be added to later.
-$sensorData = Join-Path $root "runs\data\$Name-sensors"
-$imageData = Join-Path $root "runs\data\$Name-images"
+$sensorData = Join-Path $root "runs\data\$DataName-sensors"
+$imageData = Join-Path $root "runs\data\$DataName-images"
 $engineOption = if ($Engine) { @('--engine', $Engine) } else { @() }
 
 function Invoke-Training([string[]]$Options) {
@@ -80,7 +83,7 @@ try {
         'data' {
             $output = if ($Images) { $imageData } else { $sensorData }
             $options = @('-m', 'aerosentinel.datagen.unreal_collect', '--output', $output, '--runs', $Runs,
-                '--first-seed', $FirstSeed) + $engineOption
+                '--first-seed', $FirstSeed, '--drones', $Drones) + $engineOption
             if ($Images) { $options += '--images' }
             Invoke-Training $options
         }
@@ -94,12 +97,21 @@ try {
             }
         }
         'detect' {
-            if (!(Test-Path -LiteralPath $imageData)) { throw 'No camera data yet. Run: .\scripts\train.ps1 data -Images' }
             Assert-Package 'ultralytics'
-            $dataset = Join-Path $root "runs\data\$Name-yolo"
-            Invoke-Training @('scripts\build_unreal_yolo_dataset.py', $imageData, $dataset)
-            Invoke-Training @('-m', 'aerosentinel.perception.train_yolo', '--data', (Join-Path $dataset 'dataset.yaml'),
-                '--epochs', $Epochs, '--output', (Join-Path $root "runs\detection\$Name"))
+            $dataset = Join-Path $root "runs\data\$DataName-yolo"
+            $pictures = Join-Path $dataset 'dataset.yaml'
+            $options = @('-m', 'aerosentinel.perception.train_yolo', '--data', $pictures, '--epochs', $Epochs,
+                '--output', (Join-Path $root "runs\detection\$Name"))
+            if ($Resume) {
+                $options += '--resume'
+            } elseif (Test-Path -LiteralPath (Join-Path $root "runs\detection\$Name\weights\last.pt")) {
+                throw "The detector '$Name' exists. Add -Resume to continue it, or train another: -Name other -DataName $DataName"
+            } elseif (Test-Path -LiteralPath $imageData) {
+                Invoke-Training @('scripts\build_unreal_yolo_dataset.py', $imageData, $dataset, '--train-empty-share', '0.25')
+            } elseif (!(Test-Path -LiteralPath $pictures)) {
+                throw 'No camera data yet. Run: .\scripts\train.ps1 data -Images'
+            } # otherwise the picture set was prepared by hand, for example from several recordings
+            Invoke-Training $options
         }
     }
 } finally {

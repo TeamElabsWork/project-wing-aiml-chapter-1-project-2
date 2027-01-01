@@ -106,6 +106,7 @@ def test_yolo_builder_keeps_runs_disjoint_and_empty_labels(tmp_path):
             frame = frame_dir / f"rgb_{index:06d}.png"
             frame.parent.mkdir(parents=True, exist_ok=True)
             frame.write_bytes(b"png")
+            frame.with_name(f"{frame.stem}_mask.png").write_bytes(b"mask")  # not a frame of its own
             frame.with_suffix(".txt").write_text(
                 "" if index == 0 else "0 0.5 0.5 0.2 0.2\n",
                 encoding="utf-8",
@@ -120,6 +121,7 @@ def test_yolo_builder_keeps_runs_disjoint_and_empty_labels(tmp_path):
     )
 
     assert result.returncode == 0, result.stderr
+    assert "skipped 0" in result.stdout
     train_images = list((output / "images" / "train").glob("*.png"))
     val_images = list((output / "images" / "val").glob("*.png"))
     train_runs = {path.name.split("_", 1)[0] for path in train_images}

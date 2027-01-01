@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "Core/AeroTypes.h"
 #include "AeroDockingStation.generated.h"
 
 class UStaticMeshComponent;
@@ -30,6 +31,18 @@ public:
 	/** Spawn the airframe on the pad and register it. Returns the existing drone if already placed. */
 	UFUNCTION(BlueprintCallable, Category = "Aero|Dock")
 	AAeroDronePawn* SpawnDrone();
+
+	/** The station the level was built around, however many others there are. */
+	static AAeroDockingStation* FindPrimary(const UWorld* World);
+
+	/**
+	 * Put up to Count more stations into the world, each in a region of its own and with its own drone on the
+	 * pad, in place of any earlier ones. The primary station's region is left out. Returns the new stations.
+	 */
+	static TArray<AAeroDockingStation*> PlaceInRegions(UWorld& World, int32 Count);
+
+	/** Take those stations and their drones away again. */
+	static void RemoveFromRegions(UWorld& World);
 
 	/** World transform the drone is spawned at: pad centre, half a pad above the deck. */
 	UFUNCTION(BlueprintPure, Category = "Aero|Dock")
@@ -58,10 +71,26 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Dock")
 	bool bLaunchMissionOnBeginPlay = true;
 
+	/**
+	 * Further stations that the primary one places when the level is played, each in another region with a drone
+	 * that patrols there. A trainer asks for the number it needs instead.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aero|Dock", meta = (ClampMin = "0", ClampMax = "4"))
+	int32 StationsInOtherRegions = 4;
+
+	/** 0 for the primary station; the others and their drones are numbered from 1. */
+	int32 FleetIndex = 0;
+
 	UPROPERTY(BlueprintReadOnly, Category = "Aero|Dock")
 	TObjectPtr<AAeroDronePawn> DockedDrone;
 
 protected:
+	/** Place the other regions' stations and launch their drones. */
+	void OpenOtherRegions();
+
+	/** Pad centres found so far for the other regions. */
+	TMap<EAeroZoneId, FVector> RegionSites;
+
 	/** Keep the pad mesh scaled to PadExtent when the value is edited in the level. */
 	void ApplyPadScale();
 

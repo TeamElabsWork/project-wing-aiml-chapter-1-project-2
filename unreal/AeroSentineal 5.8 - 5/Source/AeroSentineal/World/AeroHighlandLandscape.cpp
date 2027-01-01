@@ -70,7 +70,7 @@ bool AAeroHighlandLandscape::FindPlot(int32 Index, FHitResult& Centre) const
 	FVector Anchor;
 	if (Index == 0)
 	{
-		TActorIterator<AAeroDockingStation> Dock(World);
+		const auto* Dock = AAeroDockingStation::FindPrimary(World);
 		if (!Dock) return false;
 		Anchor = Dock->GetActorLocation();
 	}
